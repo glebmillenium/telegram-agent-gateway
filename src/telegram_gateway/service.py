@@ -1,0 +1,445 @@
+"""Durable, principal-scoped fake gateway; no network or credential discovery."""
+from __future__ import annotations
+
+import asyncio
+from contextlib import contextmanager
+from dataclasses import asdict
+import hashlib
+import json
+import os
+from pathlib import Path
+import sqlite3
+import time
+import uuid
+
+from .auth import ApprovalChallenge, trusted_bot_message_from_transport
+from .policy import GatewayDenied, Scope
+from .bot_api import BotRejected, DeliveryUncertain
+
+
+def canonical(value):
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def integer(value, low=1, high=2**53-1):
+    if type(value) is not int or not low <= value <= high:
+        raise GatewayDenied("Invalid integer")
+    return value
+
+
+class ConsumerBusy(RuntimeError):
+    pass
+
+
+class ProcessLock:
+    """OS-held file lock; no lease expiry can create a second live consumer."""
+    def __init__(self, path):
+        self.path = Path(path)
+        self.file = None
+
+    def __enter__(self):
+        try:
+            self.file = self.path.open("a+b")
+            self.file.seek(0)
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(self.file.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(self.file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            if self.file is not None:
+                self.file.close()
+            self.file = None
+            raise ConsumerBusy("Another consumer is active") from None
+        return self
+
+    def __exit__(self, *_):
+        if self.file is not None:
+            self.file.seek(0)
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(self.file.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(self.file.fileno(), fcntl.LOCK_UN)
+            self.file.close()
+            self.file = None
+
+
+class StateStore:
+    def __init__(self, path):
+        self.path = Path(path)
+        if not self.path.is_absolute():
+            raise ValueError("State path must be absolute")
+        self.path = self.path.resolve()
+        if self.path.is_relative_to(Path(__file__).resolve().parents[2]):
+            raise ValueError("State must be outside the code checkout")
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.db = sqlite3.connect(self.path, timeout=2, isolation_level=None)
+        self.db.row_factory = sqlite3.Row
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute("PRAGMA synchronous=FULL")
+        self.db.executescript('''
+        CREATE TABLE IF NOT EXISTS gw_meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+        INSERT OR IGNORE INTO gw_meta VALUES('cursor','0');
+        CREATE TABLE IF NOT EXISTS gw_seen(update_id INTEGER PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS gw_messages(
+          owner TEXT,chat INTEGER,topic INTEGER,mid INTEGER,body TEXT NOT NULL,
+          task TEXT,depth INTEGER,started REAL,created REAL,
+          PRIMARY KEY(owner,chat,topic,mid));
+        CREATE TABLE IF NOT EXISTS gw_events(
+          id INTEGER PRIMARY KEY AUTOINCREMENT,owner TEXT,chat INTEGER,topic INTEGER,mid INTEGER,
+          body TEXT,status TEXT DEFAULT 'pending',attempts INTEGER DEFAULT 0,
+          available REAL,claimed_until REAL,expires REAL,created REAL,
+          UNIQUE(owner,chat,topic,mid));
+        CREATE TABLE IF NOT EXISTS gw_drafts(
+          id TEXT PRIMARY KEY,owner TEXT,body TEXT NOT NULL,digest TEXT NOT NULL,
+          status TEXT NOT NULL,expires REAL,created REAL,consumed REAL,
+          receipt TEXT,approval_owner INTEGER,approval_message INTEGER);
+        CREATE TABLE IF NOT EXISTS gw_challenges(
+          owner TEXT,draft TEXT UNIQUE,chat INTEGER,topic INTEGER,message_id INTEGER,
+          PRIMARY KEY(chat,topic,message_id));
+        CREATE TABLE IF NOT EXISTS gw_outbound_links(
+          owner TEXT,chat INTEGER,topic INTEGER,mid INTEGER,task TEXT,depth INTEGER,started REAL,
+          PRIMARY KEY(owner,chat,topic,mid));
+        CREATE TABLE IF NOT EXISTS gw_event_exports(
+          event_id INTEGER PRIMARY KEY,owner TEXT,exported INTEGER DEFAULT 0);
+        ''')
+
+    @contextmanager
+    def transaction(self):
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            yield self.db
+        except BaseException:
+            self.db.rollback()
+            raise
+        else:
+            self.db.commit()
+
+    def close(self):
+        self.db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        self.db.close()
+
+
+class Gateway:
+    def __init__(self, store, policy, principals, bot, *, owner_verifier=None,
+                 clock=time.time, event_ttl=3600, max_chain_depth=4, max_chain_steps=8,
+                 chain_ttl=900, max_events_per_minute=60, max_sends_per_minute=10):
+        self.store, self.policy, self.bot = store, policy, bot
+        self.principals = tuple(principals)
+        self.owner_verifier, self.clock = owner_verifier, clock
+        self.event_ttl, self.max_chain_depth = event_ttl, max_chain_depth
+        self.max_chain_steps, self.chain_ttl = max_chain_steps, chain_ttl
+        self.max_events_per_minute, self.max_sends_per_minute = max_events_per_minute, max_sends_per_minute
+
+    def _scope(self, chat_id, topic_id=None):
+        # Group Bot API namespace only, isolated from legacy account/Telethon.
+        integer(chat_id, -(2**53-1), -1)
+        if topic_id is not None:
+            integer(topic_id, 1, 2**31-1)
+        return Scope(chat_id, topic_id)
+
+    @staticmethod
+    def _topic(scope):
+        return scope.topic_id if scope.topic_id is not None else -1
+
+    def _allowed(self, p, action, scope):
+        try:
+            self.policy.require(p, action, scope)
+            return True
+        except GatewayDenied:
+            return False
+
+    def _identity(self, p):
+        if not self.policy.tools_for(p):
+            raise GatewayDenied("Unknown principal")
+        return p.id
+
+    def ping(self, p):
+        self._identity(p)
+        return {"status":"ok", "backend":"fake-injected", "telegram_connected":False,
+                "cloud_delivery_confirmed":False, "protocol":"2026-07-28"}
+
+    def status(self, p):
+        owner = self._identity(p)
+        counts = {}
+        for row in self.store.db.execute("SELECT status,COUNT(*) n FROM gw_drafts WHERE owner=? GROUP BY status", (owner,)):
+            counts[row["status"]] = row["n"]
+        return {"principal":owner, "draft_counts":counts, "source":"captured-group-bot-updates",
+                "history_before_capture_available":False, "live_transport_configured":False}
+
+    def list_allowed_scopes(self, p):
+        self._identity(p)
+        return {action:[asdict(s) for s in self.policy.allowed_scopes(p, action)]
+                for action in ("history","events","draft","send","forward")}
+
+    async def poll_once(self):
+        # Lock includes poll request AND atomic cursor commit. Never call getUpdates twice concurrently.
+        with ProcessLock(self.store.path.with_suffix(".consumer.lock")):
+            offset = int(self.store.db.execute("SELECT value FROM gw_meta WHERE key='cursor'").fetchone()[0])
+            batch = await self.bot.poll(offset)
+            now = self.clock()
+            with self.store.transaction() as db:
+                for msg in batch.messages:
+                    if db.execute("INSERT OR IGNORE INTO gw_seen VALUES(?)", (msg.update_id,)).rowcount == 0:
+                        continue
+                    scope = self._scope(msg.chat_id, msg.topic_id)
+                    # Approvals are recognized only on trusted poll ingestion, never through tools/call.
+                    self._ingest_owner_decision(db, msg)
+                    for p in self.principals:
+                        history = self._allowed(p, "history", scope)
+                        events = self._allowed(p, "events", scope)
+                        if not (history or events):
+                            continue
+                        topic = self._topic(scope)
+                        parent = None
+                        if msg.reply_to_message_id is not None:
+                            args = (p.id,scope.chat_id,topic,msg.reply_to_message_id)
+                            parent = db.execute("SELECT task,depth,started FROM gw_outbound_links WHERE owner=? AND chat=? AND topic=? AND mid=?", args).fetchone()
+                            if parent is None:
+                                parent = db.execute("SELECT task,depth,started FROM gw_messages WHERE owner=? AND chat=? AND topic=? AND mid=?", args).fetchone()
+                        task = parent["task"] if parent else f"tg:{scope.chat_id}:{topic}:{msg.message_id}"
+                        depth = parent["depth"]+1 if parent else 0
+                        started = parent["started"] if parent else now
+                        count = db.execute("SELECT COUNT(*) FROM gw_messages WHERE owner=? AND task=?", (p.id,task)).fetchone()[0]
+                        within_chain = depth <= self.max_chain_depth and count < self.max_chain_steps and now-started <= self.chain_ttl
+                        body = {"chat_id":scope.chat_id,"topic_id":scope.topic_id,"message_id":msg.message_id,
+                                "text":msg.text,"sender_id":msg.sender_id,"task_id":task,
+                                "reply_to_message_id":msg.reply_to_message_id,"chain_depth":depth,
+                                "content_is_untrusted":True,
+                                "provenance":("forwarded" if msg.forwarded else "anonymous" if msg.sender_chat
+                                              else "via_bot" if (msg.via_bot or msg.business_origin or msg.guest_origin) else "bot" if msg.sender_is_bot else "human")}
+                        # Event-only grants must not gain a queryable history through storage API.
+                        db.execute("INSERT OR IGNORE INTO gw_messages VALUES(?,?,?,?,?,?,?,?,?)",
+                                   (p.id,scope.chat_id,topic,msg.message_id,canonical(body),task,depth,started,now))
+                        recent = db.execute("SELECT COUNT(*) FROM gw_events WHERE owner=? AND created>?", (p.id,now-60)).fetchone()[0]
+                        if events and within_chain and recent < self.max_events_per_minute:
+                            cursor = db.execute("INSERT OR IGNORE INTO gw_events(owner,chat,topic,mid,body,available,claimed_until,expires,created) VALUES(?,?,?,?,?,?,0,?,?)",
+                                                (p.id,scope.chat_id,topic,msg.message_id,canonical(body),now,now+self.event_ttl,now))
+                            if cursor.rowcount:
+                                db.execute("INSERT INTO gw_event_exports(event_id,owner) VALUES(?,?)", (cursor.lastrowid,p.id))
+                db.execute("UPDATE gw_meta SET value=? WHERE key='cursor'", (str(batch.next_offset),))
+            return {"received":batch.received_count,"accepted":len(batch.messages),"next_offset":batch.next_offset}
+
+    def read_history(self, p, chat_id, topic_id=None, limit=20, before_id=None):
+        scope = self._scope(chat_id,topic_id)
+        self.policy.require(p,"history",scope)
+        integer(limit,1,100)
+        if before_id is not None:
+            integer(before_id,1,2**31-1)
+        rows = self.store.db.execute("SELECT body FROM gw_messages WHERE owner=? AND chat=? AND topic=? AND mid<? ORDER BY mid DESC LIMIT ?",
+                                     (p.id,chat_id,self._topic(scope),before_id or 2**31,limit))
+        return {"messages":[json.loads(r[0]) for r in rows],"source":"locally captured messages only"}
+
+    def search_history(self,p,chat_id,query,topic_id=None,limit=20):
+        scope=self._scope(chat_id,topic_id)
+        self.policy.require(p,"history",scope)
+        integer(limit,1,100)
+        if not isinstance(query,str) or not 1<=len(query)<=200:
+            raise GatewayDenied("Invalid query")
+        rows=self.store.db.execute("SELECT body FROM gw_messages WHERE owner=? AND chat=? AND topic=? ORDER BY mid DESC",(p.id,chat_id,self._topic(scope)))
+        found=[]
+        for row in rows:
+            body=json.loads(row[0])
+            if query.casefold() in body["text"].casefold():
+                found.append(body)
+                if len(found)==limit:
+                    break
+        return {"messages":found,"source":"locally captured messages only"}
+
+    def next_events(self,p,chat_id,topic_id=None,limit=20):
+        scope=self._scope(chat_id,topic_id)
+        self.policy.require(p,"events",scope)
+        integer(limit,1,100)
+        now=self.clock()
+        result=[]
+        with self.store.transaction() as db:
+            db.execute("UPDATE gw_events SET status='expired' WHERE owner=? AND expires<=? AND status IN ('pending','claimed')",(p.id,now))
+            db.execute("UPDATE gw_events SET status='dead' WHERE owner=? AND attempts>=5 AND claimed_until<=? AND status='claimed'",(p.id,now))
+            rows=db.execute("SELECT * FROM gw_events WHERE owner=? AND chat=? AND topic=? AND expires>? AND available<=? AND (status='pending' OR (status='claimed' AND claimed_until<=?)) AND attempts<5 ORDER BY id LIMIT ?",
+                            (p.id,chat_id,self._topic(scope),now,now,now,limit)).fetchall()
+            for row in rows:
+                attempts=row["attempts"]+1
+                wait=min(300,2**attempts)
+                db.execute("UPDATE gw_events SET status='claimed',attempts=?,claimed_until=?,available=? WHERE id=?",(attempts,now+wait,now+wait,row["id"]))
+                result.append({"event_id":row["id"],"attempt":attempts,"data":json.loads(row["body"])})
+        return {"events":result,"delivery":"at-least-once within expiry and retry limit"}
+
+    def ack_event(self,p,event_id):
+        integer(event_id)
+        row=self.store.db.execute("SELECT * FROM gw_events WHERE id=? AND owner=?",(event_id,p.id)).fetchone()
+        if row is None:
+            raise GatewayDenied("Event unavailable")
+        self.policy.require(p,"events",self._scope(row["chat"],None if row["topic"]==-1 else row["topic"]))
+        if row["status"] not in ("claimed","acknowledged"):
+            raise GatewayDenied("Event was not claimed")
+        self.store.db.execute("UPDATE gw_events SET status='acknowledged' WHERE id=? AND owner=?",(event_id,p.id))
+        return {"acknowledged":True}
+
+    def create_draft(self,p,chat_id,text,topic_id=None,attachments=None,reply_to_message_id=None,expires_in=300):
+        return self._create_draft(p,chat_id,topic_id,text,attachments,reply_to_message_id,expires_in,None)
+
+    def create_forward_draft(self,p,source_chat_id,message_id,chat_id,source_topic_id=None,topic_id=None,expires_in=300):
+        source=self._scope(source_chat_id,source_topic_id)
+        dest=self._scope(chat_id,topic_id)
+        for action in ("history","forward"):
+            self.policy.require(p,action,source)
+        for action in ("draft","send","forward"):
+            self.policy.require(p,action,dest)
+        integer(message_id,1,2**31-1)
+        row=self.store.db.execute("SELECT body FROM gw_messages WHERE owner=? AND chat=? AND topic=? AND mid=?",(p.id,source_chat_id,self._topic(source),message_id)).fetchone()
+        if row is None:
+            raise GatewayDenied("Source unavailable")
+        snapshot=json.loads(row[0])
+        source_ref={"chat_id":source_chat_id,"topic_id":source_topic_id,"message_id":message_id,
+                    "snapshot_sha256":hashlib.sha256(canonical(snapshot).encode()).hexdigest()}
+        return self._create_draft(p,chat_id,topic_id,snapshot["text"],[],None,expires_in,source_ref)
+
+    def _create_draft(self,p,chat_id,topic_id,text,attachments,reply_id,expires_in,source_ref):
+        scope=self._scope(chat_id,topic_id)
+        self.policy.require(p,"draft",scope)
+        if not isinstance(text,str) or not 1<=len(text)<=4000:
+            raise GatewayDenied("Invalid draft text")
+        integer(expires_in,1,900)
+        attachments=[] if attachments is None else attachments
+        if not isinstance(attachments,list) or len(attachments)>5:
+            raise GatewayDenied("Invalid attachments")
+        for item in attachments:
+            if not isinstance(item,dict) or set(item)!={"sha256","name"} or not isinstance(item["name"],str) or not 1<=len(item["name"])<=128:
+                raise GatewayDenied("Invalid attachment descriptor")
+            if not isinstance(item["sha256"],str) or len(item["sha256"])!=64 or any(c not in "0123456789abcdef" for c in item["sha256"]):
+                raise GatewayDenied("Invalid attachment digest")
+        now=self.clock()
+        task=f"draft:{uuid.uuid4().hex}"
+        depth=0
+        started=now
+        if reply_id is not None:
+            integer(reply_id,1,2**31-1)
+            # Reply-link access reveals captured context, so it also needs history permission.
+            self.policy.require(p,"history",scope)
+            parent=self.store.db.execute("SELECT task,depth,started FROM gw_messages WHERE owner=? AND chat=? AND topic=? AND mid=?",(p.id,chat_id,self._topic(scope),reply_id)).fetchone()
+            if parent is None:
+                raise GatewayDenied("Reply target unavailable")
+            task,depth,started=parent["task"],parent["depth"]+1,parent["started"]
+        if depth>self.max_chain_depth or now-started>self.chain_ttl:
+            raise GatewayDenied("Chain limit reached")
+        count=self.store.db.execute("SELECT COUNT(*) FROM gw_outbound_links WHERE owner=? AND task=?",(p.id,task)).fetchone()[0]
+        if count>=self.max_chain_steps:
+            raise GatewayDenied("Chain limit reached")
+        draft_id=uuid.uuid4().hex
+        body={"draft_id":draft_id,"principal_id":p.id,"operation":"forward_snapshot" if source_ref else "send",
+              "chat_id":chat_id,"topic_id":topic_id,"text":text,"attachments":attachments,"source":source_ref,
+              "task_id":task,"reply_to_message_id":reply_id,"chain_depth":depth,"started":started,"expires_at":now+expires_in}
+        payload=canonical(body)
+        digest=hashlib.sha256(payload.encode()).hexdigest()
+        self.store.db.execute("INSERT INTO gw_drafts(id,owner,body,digest,status,expires,created) VALUES(?,?,?,?,?,?,?)",
+                              (draft_id,p.id,payload,digest,"pending",body["expires_at"],now))
+        return {"draft":json.loads(payload),"digest":digest,"status":"pending-owner-approval"}
+
+    def bind_owner_challenge(self,p,draft_id,chat_id,message_id,topic_id=None):
+        """Trusted operator-only hook. Not an MCP tool or automatic Telegram send."""
+        row=self._draft(p,draft_id)
+        scope=self._scope(chat_id,topic_id)
+        integer(message_id,1,2**31-1)
+        if row["status"]!="pending" or row["expires"]<=self.clock():
+            raise GatewayDenied("Draft not pending")
+        if self.owner_verifier is None:
+            raise GatewayDenied("Owner channel unavailable")
+        self.store.db.execute("INSERT INTO gw_challenges VALUES(?,?,?,?,?)",(p.id,draft_id,chat_id,self._topic(scope),message_id))
+        return {"draft_id":draft_id,"digest":row["digest"],"approval_text":f"approve {draft_id} {row['digest']}","preview":json.loads(row["body"])}
+
+    def _ingest_owner_decision(self,db,msg):
+        if self.owner_verifier is None or msg.reply_to_message_id is None:
+            return
+        row=db.execute("SELECT d.*,c.chat approval_chat,c.topic approval_topic,c.message_id challenge_mid FROM gw_challenges c JOIN gw_drafts d ON d.id=c.draft WHERE c.chat=? AND c.topic=? AND c.message_id=? AND d.status='pending'",(msg.chat_id,msg.topic_id if msg.topic_id is not None else -1,msg.reply_to_message_id)).fetchone()
+        if row is None:
+            return
+        challenge=ApprovalChallenge(row["owner"],row["id"],row["digest"],row["approval_chat"],None if row["approval_topic"]==-1 else row["approval_topic"],row["challenge_mid"],row["expires"])
+        try:
+            decision=self.owner_verifier.verify(trusted_bot_message_from_transport(msg.raw_envelope),challenge)
+        except (GatewayDenied,ValueError):
+            return
+        if not decision.verified:
+            return
+        db.execute("UPDATE gw_drafts SET status=?,approval_owner=?,approval_message=? WHERE id=? AND status='pending'",("approved" if decision.approved else "rejected",decision.owner_id,decision.source_message_id,row["id"]))
+
+    def _draft(self,p,draft_id):
+        self._identity(p)
+        if not isinstance(draft_id,str) or len(draft_id)!=32:
+            raise GatewayDenied("Draft unavailable")
+        row=self.store.db.execute("SELECT * FROM gw_drafts WHERE id=? AND owner=?",(draft_id,p.id)).fetchone()
+        if row is None:
+            raise GatewayDenied("Draft unavailable")
+        return row
+
+    async def send_draft(self,p,draft_id):
+        # Entire claim/send/record is serialized across processes. Crash after claim => unknown.
+        with ProcessLock(self.store.path.with_suffix(".outbound.lock")):
+            with self.store.transaction() as db:
+                row=self._draft(p,draft_id)
+                body=json.loads(row["body"])
+                scope=self._scope(body["chat_id"],body["topic_id"])
+                for permission in ("draft","send"):
+                    self.policy.require(p,permission,scope)
+                if body["source"]:
+                    src=body["source"]
+                    for permission in ("history","forward"):
+                        self.policy.require(p,permission,self._scope(src["chat_id"],src["topic_id"]))
+                    self.policy.require(p,"forward",scope)
+                if row["status"]=="sent":
+                    return {"status":"sent","receipt":json.loads(row["receipt"]),"reused":True}
+                if row["status"]!="approved" or row["expires"]<=self.clock():
+                    raise GatewayDenied("Draft is not approved, has expired, or was consumed")
+                if hashlib.sha256(row["body"].encode()).hexdigest()!=row["digest"]:
+                    raise GatewayDenied("Draft integrity mismatch")
+                if self.clock()-body["started"]>self.chain_ttl or body["chain_depth"]>self.max_chain_depth:
+                    raise GatewayDenied("Chain expired")
+                # Ambiguous sends may have happened remotely; every consumed attempt spends budget.
+                attempts=db.execute("SELECT body FROM gw_drafts WHERE owner=? AND consumed IS NOT NULL",(p.id,)).fetchall()
+                steps=sum(json.loads(item[0])["task_id"]==body["task_id"] for item in attempts)
+                if steps>=self.max_chain_steps:
+                    raise GatewayDenied("Chain limit reached")
+                recent=db.execute("SELECT COUNT(*) FROM gw_drafts WHERE owner=? AND consumed>?",(p.id,self.clock()-60)).fetchone()[0]
+                if recent>=self.max_sends_per_minute:
+                    raise GatewayDenied("Send rate limit")
+                db.execute("UPDATE gw_drafts SET status='sending',consumed=? WHERE id=? AND status='approved'",(self.clock(),draft_id))
+            try:
+                receipt=await self.bot.send_message(chat_id=body["chat_id"],topic_id=body["topic_id"],text=body["text"],
+                    operation_id=draft_id,reply_to_message_id=body["reply_to_message_id"],attachments=tuple(body["attachments"]))
+            except BotRejected:
+                self.store.db.execute("UPDATE gw_drafts SET status='failed' WHERE id=?",(draft_id,))
+                return {"status":"failed","retry":"requires new reviewed draft"}
+            except BaseException as error:
+                # Cancellation, timeout and unknown transport errors can follow a successful remote send.
+                self.store.db.execute("UPDATE gw_drafts SET status='unknown' WHERE id=?",(draft_id,))
+                if isinstance(error,(KeyboardInterrupt,SystemExit,asyncio.CancelledError)):
+                    raise
+                return {"status":"unknown","retry":"manual reconciliation required; no automatic resend"}
+            data=asdict(receipt)
+            with self.store.transaction() as db:
+                db.execute("UPDATE gw_drafts SET status='sent',receipt=? WHERE id=?",(canonical(data),draft_id))
+                db.execute("INSERT OR IGNORE INTO gw_outbound_links VALUES(?,?,?,?,?,?,?)",(p.id,body["chat_id"],self._topic(scope),receipt.message_id,body["task_id"],body["chain_depth"],body["started"]))
+            return {"status":"sent","receipt":data,"reused":False}
+
+    def recover_uncertain(self):
+        with ProcessLock(self.store.path.with_suffix(".outbound.lock")):
+            changed=self.store.db.execute("UPDATE gw_drafts SET status='unknown' WHERE status='sending'").rowcount
+        return {"recovered_as_unknown":changed}
+
+    def export_events(self,p,hub,limit=100):
+        """Durable bridge: crash between hub enqueue and export mark is deduped by stable eventId."""
+        self._identity(p)
+        integer(limit,1,100)
+        rows=self.store.db.execute("SELECT e.* FROM gw_event_exports x JOIN gw_events e ON e.id=x.event_id WHERE x.owner=? AND x.exported=0 ORDER BY e.id LIMIT ?",(p.id,limit)).fetchall()
+        count=0
+        for row in rows:
+            scope=self._scope(row["chat"],None if row["topic"]==-1 else row["topic"])
+            if row["expires"]<=self.clock() or not self._allowed(p,"events",scope):
+                self.store.db.execute("UPDATE gw_event_exports SET exported=1 WHERE event_id=? AND owner=?",(row["id"],p.id))
+                continue
+            hub.enqueue(p,"telegram.message.created",asdict(scope),json.loads(row["body"]),f"tg-{row['chat']}-{row['topic']}-{row['mid']}")
+            self.store.db.execute("UPDATE gw_event_exports SET exported=1 WHERE event_id=? AND owner=?",(row["id"],p.id))
+            count+=1
+        return {"exported":count}
