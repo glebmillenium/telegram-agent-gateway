@@ -129,9 +129,13 @@ def _routine_routes(raw, profiles):
     fields = {"principal_id", "bot_reference", "url", "bearer_ref"}
     for route_id, route in raw.items():
         if (type(route_id) is not str or not _INTEGRATION_IDENTIFIER.fullmatch(route_id)
-                or type(route) is not dict or set(route) != fields):
+                or type(route) is not dict or not fields <= set(route)
+                or set(route) - fields - {"addressing"}):
             _bad()
-        routes[route_id] = {**copy.deepcopy(route),
+        addressing = route.get("addressing", "mentions_or_replies")
+        if type(addressing) is not str or addressing != "mentions_or_replies":
+            _bad()
+        routes[route_id] = {**copy.deepcopy(route), "addressing": addressing,
                             "principal_id": _identity(route["principal_id"]),
                             "bot_reference": _username(route["bot_reference"])}
     used = set()

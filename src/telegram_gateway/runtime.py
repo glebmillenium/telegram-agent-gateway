@@ -5,6 +5,7 @@ import argparse
 import asyncio
 from contextlib import asynccontextmanager
 import json
+import re
 import sqlite3
 from pathlib import Path
 import time
@@ -285,7 +286,8 @@ class Runtime:
                     route_loader = lambda ref, url=route.url: load_secret(
                         ref, secrets_dir=self.cfg.secrets_dir, live_mode=True, expected_url=url)
                 sink = GrokRoutineSink(self._routine_path(route.fingerprint()), route, authorizer, route_loader,
-                                       sender=sender, resolver=resolver)
+                                       sender=sender, resolver=resolver,
+                                       event_filter=lambda data, route=route: self._routine_addressed(route, data))
                 self.routine_sinks[route_id] = sink
                 self.routine_status[route_id] = "ready" if sender is not None else "unavailable"
             except Exception:
@@ -306,6 +308,31 @@ class Runtime:
                 or principal.id != route.principal_id or self.cfg.bot_reference != route.bot_reference):
             raise GatewayDenied("Routine route is unavailable")
         self._event_authorize(principal, name, arguments)
+
+    def _routine_addressed(self, route, data):
+        """Select a recipient, never grant authority from text or display names."""
+        sender = data.get("sender_id")
+        if (route.addressing != "mentions_or_replies"
+                or data.get("provenance") not in {"human", "bot"}
+                or type(sender) is not int or not 1 <= sender <= 2**52 - 1
+                or sender == self.cfg.expected_bot_id):
+            return False
+        reply = data.get("reply_to_message_id")
+        if type(reply) is int and 1 <= reply <= 2**31 - 1:
+            topic = data.get("topic_id")
+            own_reply = self.store.db.execute(
+                "SELECT 1 FROM gw_outbound_links WHERE owner=? AND chat=? AND topic=? AND mid=?",
+                (route.principal_id, data["chat_id"], -1 if topic is None else topic, reply)).fetchone()
+            if own_reply is not None:
+                return True
+        text = data.get("text")
+        if type(text) is not str:
+            return False
+        # ASCII case-insensitive handles; Unicode-aware boundaries prevent a
+        # username prefix or an email local part from becoming an addressee.
+        prefix = r"(?<![\w.!#$%&'*+/=?^`{|}~@-])"
+        mention = r"@(?ai:" + re.escape(route.bot_reference) + r")(?![\w@-]|\.\w)"
+        return re.search(prefix + r"(?:" + mention + r"|/[A-Za-z0-9_]{1,32}" + mention + r")", text) is not None
 
     def export_routine_events(self, route_id, *, limit=100):
         """Independent durable bridge; never consumes MCP Events export state."""
@@ -331,6 +358,8 @@ class Runtime:
             if permitted:
                 body = json.loads(row["body"])
                 self.gateway._check_bot(body)
+                permitted = self._routine_addressed(route, body)
+            if permitted:
                 body.pop("bot_reference", None)
                 event_id = self.gateway._namespace(f"tg-{row['chat']}-{row['topic']}-{row['mid']}")
                 # Outbox dedup closes the crash window before cursor advancement.

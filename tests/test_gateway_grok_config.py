@@ -45,7 +45,7 @@ def test_catalog_route_is_bound_immutable_configured_and_never_verified(tmp_path
     child = cfg.bot_configs["alpha_test_bot"]
     expected = {"route_id": "alpha_routine", "principal_id": "agent-alpha",
                 "bot_reference": "alpha_test_bot", "url": "https://hooks.example/alpha",
-                "bearer_ref": SecretRef("env", "SYNTHETIC_GROK_ALPHA")}
+                "bearer_ref": SecretRef("env", "SYNTHETIC_GROK_ALPHA"), "addressing": "mentions_or_replies"}
     assert cfg.routine_routes == child.routine_routes == {"alpha_routine": expected}
     metadata = cfg.agent_profiles[0]["integration"]
     assert metadata["enabled"] is True and metadata["status"] == "configured"
@@ -231,3 +231,18 @@ def test_local_webhook_ref_is_route_bound_pure_and_fingerprint_compatible(tmp_pa
     data["routine_routes"]["alpha_routine"]["bearer_ref"] = {"local_webhook": "foreign_routine"}
     with pytest.raises(RuntimeConfigError, match="routine bearer reference"):
         parse(data, tmp_path)
+
+
+@pytest.mark.parametrize("value", ["all_messages", "broadcast", "", None, True, [], {}])
+def test_route_addressing_cannot_enable_broadcast_or_unknown_modes(tmp_path, value):
+    data = config(tmp_path)
+    data["routine_routes"]["alpha_routine"]["addressing"] = value
+    with pytest.raises(RuntimeConfigError):
+        parse(data, tmp_path)
+
+
+def test_explicit_addressed_mode_is_preserved(tmp_path):
+    data = config(tmp_path)
+    data["routine_routes"]["alpha_routine"]["addressing"] = "mentions_or_replies"
+    cfg = parse(data, tmp_path)
+    assert cfg.routine_routes["alpha_routine"]["addressing"] == "mentions_or_replies"

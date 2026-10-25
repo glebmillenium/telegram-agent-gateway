@@ -17,6 +17,10 @@ ALPHA, BETA = "alpha_test_bot", "beta_test_bot"
 CHAT = -1001
 
 
+def addressed_message(update, chat, text, *, bot=ALPHA, **kwargs):
+    return message(update, chat, "@" + bot + " " + text, **kwargs)
+
+
 def config(tmp_path, *, routes=True):
     data = {"version": 1, "mode": "fake", "state_dir": str(tmp_path / "state"),
             "agents": [], "routine_routes": {}, "auth": {"mode": "fake", "credentials": {}},
@@ -41,7 +45,7 @@ def dependencies(*, updates=True, outcomes=None):
     sent, loaded = {ALPHA: [], BETA: []}, {ALPHA: [], BETA: []}
     transports, senders, loaders, resolvers = {}, {}, {}, {}
     for name, reference in (("alpha", ALPHA), ("beta", BETA)):
-        transports[reference] = FakeBotTransport([message(1, CHAT, name + " synthetic event", topic=7)] if updates else [])
+        transports[reference] = FakeBotTransport([addressed_message(1, CHAT, name + " synthetic event", bot=reference, topic=7)] if updates else [])
         async def sender(target, body, headers, ref=reference):
             assert headers["Authorization"] == "Bearer PUBLIC_SYNTHETIC_FIXTURE"
             sent[ref].append(json.loads(body))
@@ -84,8 +88,8 @@ async def test_per_bot_route_isolation_and_mcp_export_independence(tmp_path):
         for child, route in ((a, "alpha_routine"), (b, "beta_routine")):
             result = await child.routine_once(route)
             assert result == {"status": "accepted", "run_completed": False}
-        assert sent[ALPHA][0]["data"]["text"] == "alpha synthetic event"
-        assert sent[BETA][0]["data"]["text"] == "beta synthetic event"
+        assert sent[ALPHA][0]["data"]["text"] == "@alpha_test_bot alpha synthetic event"
+        assert sent[BETA][0]["data"]["text"] == "@beta_test_bot beta synthetic event"
         assert sent[ALPHA][0]["eventId"] != sent[BETA][0]["eventId"]
         assert loaded[ALPHA][0].value == "SYNTHETIC_ROUTINE_ALPHA"
         assert loaded[BETA][0].value == "SYNTHETIC_ROUTINE_BETA"
@@ -128,14 +132,14 @@ async def test_new_route_is_future_only_and_removed_route_never_replays(tmp_path
     enabled = make_runtime(config(tmp_path), **deps)
     await enabled.start()
     assert (await enabled.children[ALPHA].routine_once("alpha_routine"))["status"] == "idle"
-    deps["transports"][ALPHA].updates.append(message(2, CHAT, "queued before revoke", topic=7))
+    deps["transports"][ALPHA].updates.append(addressed_message(2, CHAT, "queued before revoke", topic=7))
     await enabled.children[ALPHA].gateway.poll_once()
     enabled.children[ALPHA].export_routine_events("alpha_routine")
     old_path = enabled.children[ALPHA].routine_sinks["alpha_routine"].path
     await enabled.close()
     removed = make_runtime(config(tmp_path, routes=False), **deps)
     await removed.start()
-    deps["transports"][ALPHA].updates.append(message(3, CHAT, "while route disabled", topic=7))
+    deps["transports"][ALPHA].updates.append(addressed_message(3, CHAT, "while route disabled", topic=7))
     await removed.children[ALPHA].gateway.poll_once()
     await removed.close()
     with sqlite3.connect(old_path) as db:
@@ -144,10 +148,10 @@ async def test_new_route_is_future_only_and_removed_route_never_replays(tmp_path
     await again.start()
     try:
         assert (await again.children[ALPHA].routine_once("alpha_routine"))["status"] == "idle"
-        deps["transports"][ALPHA].updates.append(message(4, CHAT, "future enabled event", topic=7))
+        deps["transports"][ALPHA].updates.append(addressed_message(4, CHAT, "future enabled event", topic=7))
         await again.children[ALPHA].gateway.poll_once()
         assert (await again.children[ALPHA].routine_once("alpha_routine"))["status"] == "accepted"
-        assert [v["data"]["text"] for v in sent[ALPHA]] == ["future enabled event"]
+        assert [v["data"]["text"] for v in sent[ALPHA]] == ["@alpha_test_bot future enabled event"]
     finally:
         await again.close()
 

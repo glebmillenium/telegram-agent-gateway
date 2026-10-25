@@ -61,10 +61,13 @@ class Route:
     bot_reference: str
     url: str = field(repr=False)
     bearer_ref: object | None = field(default=None, repr=False)
+    addressing: str = "mentions_or_replies"
 
     def __post_init__(self):
         try:
             if type(self.route_id) is not str or not _IDENTIFIER.fullmatch(self.route_id):
+                raise ValueError()
+            if type(self.addressing) is not str or self.addressing != "mentions_or_replies":
                 raise ValueError()
             _principal_id(self.principal_id)
             if validate_bot_name(self.bot_reference) != self.bot_reference:
@@ -77,7 +80,7 @@ class Route:
 
     def fingerprint(self):
         return hashlib.sha256(_json([self.route_id, self.principal_id, self.bot_reference,
-                                    self.url, _ref_identity(self.bearer_ref)]).encode()).hexdigest()
+                                    self.url, _ref_identity(self.bearer_ref), self.addressing]).encode()).hexdigest()
 
 
 class _BearerHeaders(dict):
@@ -158,17 +161,20 @@ class PinnedGrokRoutineSender:
 
 class GrokRoutineSink:
     def __init__(self, db_path, route: Route, authorizer, secret_loader, sender=None, resolver=None,
-                 clock=time.time, *, max_age_seconds=3600):
+                 clock=time.time, *, max_age_seconds=3600, event_filter=None):
         if type(route) is not Route or not callable(authorizer) or not callable(secret_loader):
             raise GrokRoutineError("Routine dependencies rejected")
         if type(max_age_seconds) is not int or not 60 <= max_age_seconds <= 3600:
             raise GrokRoutineError("Routine expiry rejected")
         if sender is not None and not callable(sender) or resolver is not None and not callable(resolver):
             raise GrokRoutineError("Routine transport rejected")
+        if event_filter is not None and not callable(event_filter):
+            raise GrokRoutineError("Routine event filter rejected")
         self.path = _external_path(db_path)
         self.route, self.authorizer, self.secret_loader = route, authorizer, secret_loader
         self.sender, self.resolver, self.clock = sender, resolver, clock
         self.max_age_seconds = max_age_seconds
+        self.event_filter = event_filter
         self._lock = asyncio.Lock()
         self.db = sqlite3.connect(self.path, timeout=5, isolation_level=None)
         self.db.row_factory = sqlite3.Row
@@ -229,6 +235,12 @@ class GrokRoutineSink:
                 if inspect.iscoroutine(result):
                     result.close()
                 raise ValueError()
+            if self.event_filter is not None:
+                accepted = self.event_filter(normalized)
+                if accepted is not True:
+                    if inspect.iscoroutine(accepted):
+                        accepted.close()
+                    raise ValueError()
             return normalized
         except Exception:
             raise GrokRoutineError("Routine event access denied") from None

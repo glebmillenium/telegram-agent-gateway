@@ -465,7 +465,7 @@ class RuntimeConfig:
             result[route_id] = MappingProxyType({
                 "route_id": route_id, "principal_id": route["principal_id"],
                 "bot_reference": child.bot_reference, "url": _callback(route["url"]),
-                "bearer_ref": bearer,
+                "bearer_ref": bearer, "addressing": route["addressing"],
             })
         return MappingProxyType(result)
 

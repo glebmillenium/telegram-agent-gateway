@@ -12,7 +12,7 @@ async def test_full_outbox_drains_and_cursor_retries_only_unenqueued_row(tmp_pat
     await runtime.start()
     try:
         child=runtime.children[ALPHA]
-        deps['transports'][ALPHA].updates=[message(i,CHAT,f'fixture {i}',topic=7) for i in (1,2,3)]
+        deps['transports'][ALPHA].updates=[message(i,CHAT,f'@{ALPHA} fixture {i}',topic=7) for i in (1,2,3)]
         await child.gateway.poll_once()
         first=await child.routine_once('alpha_routine')
         assert first=={'status':'accepted','run_completed':False,'export_deferred':True}
