@@ -480,6 +480,61 @@ class Gateway:
             raise GatewayDenied("Draft unavailable for this bot") from None
         return row
 
+    def get_draft_status(self, p, draft_id):
+        """Read one owned draft's metadata, without a send, claim or reconciliation."""
+        if type(draft_id) is not str or len(draft_id) != 32 or any(c not in "0123456789abcdef" for c in draft_id):
+            raise GatewayDenied("Draft unavailable")
+        row = self._draft(p, draft_id)
+        body = json.loads(row["body"])
+        scope = self._scope(body["chat_id"], body["topic_id"])
+        for permission in ("draft", "send"):
+            self.policy.require(p, permission, scope)
+        if body.get("principal_id") != p.id or hashlib.sha256(row["body"].encode()).hexdigest() != row["digest"]:
+            raise GatewayDenied("Draft unavailable")
+        if row["status"] not in {"pending", "approved", "rejected", "sending", "sent", "failed", "unknown"}:
+            raise GatewayDenied("Draft unavailable")
+        result = {"draft_id": draft_id, "status": row["status"],
+                  "expired": row["expires"] <= self.clock(),
+                  "attempt_started": row["consumed"] is not None,
+                  "failure": self._draft_failure_metadata(row["failure"]), "receipt": None}
+        if row["receipt"] is not None:
+            try:
+                receipt = json.loads(row["receipt"])
+                self._check_bot(receipt)
+                integer(receipt["message_id"], 1, 2**31 - 1)
+                receipt_scope = self._scope(receipt["chat_id"], receipt["topic_id"])
+                if (receipt_scope != scope or receipt.get("operation_id") != self._namespace(draft_id)
+                        or type(receipt.get("synthetic")) is not bool):
+                    raise ValueError()
+                result["receipt"] = self._tag_bot({key: receipt[key] for key in
+                    ("message_id", "chat_id", "topic_id", "operation_id", "synthetic")})
+            except (ValueError, TypeError, KeyError):
+                raise GatewayDenied("Draft receipt unavailable") from None
+        return result
+
+    @staticmethod
+    def _draft_failure_metadata(raw):
+        # Old failures have no details. Never expose arbitrary persisted strings.
+        try:
+            failure = json.loads(raw) if raw is not None else None
+        except (ValueError, TypeError):
+            return None
+        if type(failure) is not dict:
+            return None
+        kind = failure.get("kind")
+        if type(kind) is not str:
+            return None
+        if kind in {"telegram_rejected", "rejected_without_api_code"}:
+            code, retry = failure.get("api_error_code"), failure.get("retry_after_seconds")
+            return {"kind": kind,
+                    "api_error_code": code if type(code) is int and 400 <= code <= 599 else None,
+                    "retry_after_seconds": retry if type(retry) is int and 1 <= retry <= 86400 else None}
+        if (kind == "delivery_uncertain" and failure.get("stage") in ("transport", "receipt_persistence")
+                and failure.get("error_category") in ("cancelled", "timeout", "connection", "sqlite",
+                                                       "persistence", "adapter_uncertain", "unexpected")):
+            return {key: failure[key] for key in ("kind", "stage", "error_category")}
+        return None
+
     async def send_draft(self,p,draft_id):
         # Entire claim/send/record is serialized across processes. Crash after claim => unknown.
         with ProcessLock(self.store.path.with_suffix(".outbound.lock")):
@@ -541,12 +596,11 @@ class Gateway:
                         "retry":"no automatic resend; inspect failure before creating another draft"}
             except BaseException as error:
                 # Cancellation, timeout and unknown transport errors can follow a successful remote send.
-                self.store.db.execute("UPDATE gw_drafts SET status='unknown' WHERE id=?",(draft_id,))
-                if standing is not None:
-                    self._open_standing_circuit()
+                failure = self._record_uncertain(draft_id, error, "transport", standing)
                 if isinstance(error,(KeyboardInterrupt,SystemExit,asyncio.CancelledError)):
                     raise
-                return {"status":"unknown","retry":"manual reconciliation required; no automatic resend"}
+                return {"status":"unknown","failure":failure,
+                        "retry":"manual reconciliation required; no automatic resend"}
             try:
                 data=self._tag_bot(asdict(receipt))
                 with self.store.transaction() as db:
@@ -555,16 +609,44 @@ class Gateway:
             except BaseException as error:
                 # The network may already have succeeded. A durable 'sending'
                 # claim also blocks later standing sends if this write fails.
-                try:
-                    self.store.db.execute("UPDATE gw_drafts SET status='unknown' WHERE id=?",(draft_id,))
-                    if standing is not None:
-                        self._open_standing_circuit()
-                except Exception:
-                    pass
+                failure = self._record_uncertain(draft_id, error, "receipt_persistence", standing)
                 if isinstance(error,(KeyboardInterrupt,SystemExit,asyncio.CancelledError)):
                     raise
-                return {"status":"unknown","retry":"manual reconciliation required; no automatic resend"}
+                return {"status":"unknown","failure":failure,
+                        "retry":"manual reconciliation required; no automatic resend"}
             return {"status":"sent","receipt":data,"reused":False}
+
+    def _record_uncertain(self, draft_id, error, stage, standing):
+        # Fixed categories only: never serialize exception text, class names,
+        # causes, URLs or stack traces. "transport" means awaiting the adapter,
+        # not proof of an HTTP attempt; its erased cause remains unknown.
+        if isinstance(error, (KeyboardInterrupt, SystemExit, asyncio.CancelledError)):
+            category = "cancelled"
+        elif isinstance(error, TimeoutError):
+            category = "timeout"
+        elif isinstance(error, ConnectionError):
+            category = "connection"
+        elif isinstance(error, sqlite3.Error):
+            category = "sqlite"
+        elif isinstance(error, DeliveryUncertain):
+            category = "adapter_uncertain"
+        else:
+            category = "persistence" if stage == "receipt_persistence" else "unexpected"
+        failure = {"kind": "delivery_uncertain", "stage": stage, "error_category": category}
+        try:
+            self.store.db.execute("UPDATE gw_drafts SET status='unknown',failure=? WHERE id=?",
+                                  (canonical(failure), draft_id))
+        except Exception:
+            # The already committed sending/consumed claim still denies retry.
+            # Metadata persistence failure cannot imply rejection or success.
+            pass
+        if standing is not None:
+            try:
+                self._open_standing_circuit()
+            except Exception:
+                # The durable unresolved standing attempt also closes the gate.
+                pass
+        return failure
 
     def _open_standing_circuit(self):
         self.store.db.execute("INSERT INTO gw_meta(key,value) VALUES('standing_send_circuit','open') ON CONFLICT(key) DO UPDATE SET value='open'")

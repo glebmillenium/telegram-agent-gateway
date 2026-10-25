@@ -103,7 +103,8 @@ def test_wrong_auth_denied_scope_and_tool_errors_have_no_sensitive_output(auth_f
     mock_client(monkeypatch, lambda request: httpx.Response(status, json=body))
     assert client_module.main(["--auth-file", str(auth_file), "read-history", "--chat-id", "-9999", "--all-topics"]) == 1
     output = capsys.readouterr()
-    assert output.out == "" and output.err == "Local gateway command failed\n"
+    expected = "Gateway tool reported an error\n" if body.get("result", {}).get("isError") is True else "Local gateway command failed\n"
+    assert output.out == "" and output.err == expected
 
 
 def test_network_exception_cannot_echo_token_or_request(auth_file, monkeypatch, capsys):
@@ -189,6 +190,48 @@ def test_bad_gateway_response_fails_without_raw_output(auth_file, monkeypatch, c
 
 
 DRAFT_ID = "0123456789abcdef0123456789abcdef"
+
+
+def test_draft_status_is_one_read_request_without_implicit_retry_or_ack(auth_file, monkeypatch, capsys):
+    calls = []
+    metadata = {"draft_id": DRAFT_ID, "status": "unknown", "expired": True,
+                "attempt_started": True, "failure": None, "receipt": None}
+    def handler(request):
+        calls.append(request)
+        body = json.loads(request.content)
+        assert request.headers["Mcp-Name"] == "get_draft_status"
+        assert body["params"]["arguments"] == {"draft_id": DRAFT_ID}
+        return success(metadata)
+    mock_client(monkeypatch, handler)
+    assert client_module.main(["--auth-file", str(auth_file), "draft-status", "--draft-id", DRAFT_ID]) == 0
+    output = capsys.readouterr()
+    assert json.loads(output.out) == metadata and output.err == "" and len(calls) == 1
+
+
+@pytest.mark.parametrize("extra", [["--draft-id", "A" * 32], ["--draft-id", DRAFT_ID, "--principal", TOKEN],
+                                    ["--draft-id", DRAFT_ID, "--chat-id", "-1101"], []])
+def test_draft_status_bad_id_or_selector_fails_before_auth(monkeypatch, capsys, extra):
+    monkeypatch.setattr(client_module, "_load_bearer", lambda *a: pytest.fail("invalid ID read credential"))
+    with pytest.raises(SystemExit) as error:
+        client_module.main(["--auth-file", "unused", "draft-status", *extra])
+    output = capsys.readouterr()
+    assert error.value.code == 2 and output.out == "" and output.err == "Invalid local client command\n"
+
+
+def test_explicit_tool_error_does_not_imply_historical_send_outcome(auth_file, monkeypatch, capsys):
+    calls = []
+    def handler(request):
+        calls.append(request)
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": client_module.REQUEST_ID, "result": {
+            "isError": True, "content": [{"type": "text", "text": "arbitrary private error " + TOKEN}],
+            "structuredContent": {"do_not_echo": TOKEN}}})
+    mock_client(monkeypatch, handler)
+    assert client_module.main(["--auth-file", str(auth_file), "send-draft", "--draft-id", DRAFT_ID]) == 1
+    output = capsys.readouterr()
+    assert output.out == "" and TOKEN not in output.err and "arbitrary" not in output.err
+    assert output.err == ("Gateway tool reported an error\n"
+                          "Inspect draft-status; do not automatically retry. This does not determine an earlier send outcome.\n")
+    assert len(calls) == 1
 
 
 def test_send_draft_uses_only_exact_existing_id_and_one_fixed_loopback_request(auth_file, monkeypatch, capsys):

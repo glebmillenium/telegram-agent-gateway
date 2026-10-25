@@ -237,6 +237,10 @@ Pulling events reserves each event for 120 seconds by default, independently of 
 
 A definite outbound rejection is stored as `failed`, with a fixed failure category, validated API error code (or null) and retry delay (or null). Raw API descriptions and secrets are not retained. Older failed drafts have no recorded failure details; do not infer a historical API code from their status. The local client distinguishes this from `unknown`, where a send may have succeeded without a verified receipt. Neither result is automatically retried. Replies keep `allow_sending_without_reply=false`: deleting the target must not cause an unthreaded fallback.
 
+Use `draft-status --draft-id <known ID>` with the same local auth file to inspect one owned draft without sending, claiming events, or reconciling it. The read requires the existing draft and send grants for that exact chat/topic and returns metadata only: status, expiry, attempt_started, safe failure fields, and a validated receipt. `pending` with `attempt_started:false` means no send claim at the snapshot time; it is not an instruction to send it. A generic MCP tool error alone does not establish whether a side effect occurred.
+
+New uncertain sends retain a fixed stage (`transport` or `receipt_persistence`) and allowlisted error category. Transport means awaiting the adapter, including receipt validation; it does not prove that an HTTP request reached Telegram. `adapter_uncertain` intentionally does not distinguish a wrapped timeout, cancellation, or invalid receipt. No exception text, URL, credential, or traceback is stored. Historical missing diagnostics stay null. A restart preserves unresolved attempts and the standing-send circuit; diagnostic lookup never clears that guard or retries pending drafts.
+
 ## Статус доставки в облачную модель
 
 MCP-инструменты `ping` и `status` возвращают `cloud_delivery_confirmed: null` и `cloud_delivery_status: "not_evaluated"`. Эти вызовы не проверяют доставку в модель. Значения не означают сбой доставки или отсутствие такой возможности, в том числе когда Telegram подключён или дочерний runtime недоступен.

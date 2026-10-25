@@ -23,13 +23,17 @@ _BEARER = re.compile(r"[A-Za-z0-9._~+/-]+=*\Z")
 _DRAFT_ID = re.compile(r"[0-9a-f]{32}\Z")
 _TOOLS = {"ping": "ping", "status": "status", "list-scopes": "list_allowed_scopes", "read-history": "read_history",
           "search-history": "search_history", "next-events": "next_events", "ack-event": "ack_event",
-          "create-draft": "create_draft", "send-draft": "send_draft"}
+          "create-draft": "create_draft", "send-draft": "send_draft", "draft-status": "get_draft_status"}
 _MAX_AUTH_BYTES = 65536
 _MAX_RESPONSE_BYTES = 1048576
 
 
 class LocalClientError(ValueError):
     pass
+
+
+class GatewayToolError(LocalClientError):
+    """A tool error does not determine whether a side effect occurred."""
 
 
 def _pairs(items):
@@ -84,7 +88,7 @@ def _redact(value, bearer):
 def _call(tool, arguments, bearer):
     if tool not in _TOOLS.values():
         raise LocalClientError("Local command is unavailable")
-    if tool == "send_draft" and (type(arguments) is not dict or set(arguments) != {"draft_id"}
+    if tool in {"send_draft", "get_draft_status"} and (type(arguments) is not dict or set(arguments) != {"draft_id"}
             or type(arguments["draft_id"]) is not str or not _DRAFT_ID.fullmatch(arguments["draft_id"])):
         raise LocalClientError("Invalid draft reference")
     if tool == "ack_event" and (type(arguments) is not dict or set(arguments) != {"event_id"}
@@ -117,12 +121,16 @@ def _call(tool, arguments, bearer):
                 or body["jsonrpc"] != "2.0" or body["id"] != REQUEST_ID):
             raise ValueError()
         result = body["result"]
+        if type(result) is dict and result.get("isError") is True:
+            raise GatewayToolError("Gateway tool reported an error")
         if type(result) is not dict or result.get("isError", False) is not False:
             raise ValueError()
         output = result.get("structuredContent", result)
         if type(output) is not dict:
             raise ValueError()
         return _redact(output, bearer)
+    except GatewayToolError:
+        raise
     except (httpx.HTTPError, OSError, ValueError, TypeError, UnicodeError, RecursionError):
         raise LocalClientError("Gateway request failed") from None
 
@@ -197,6 +205,9 @@ def main(argv=None):
         "Submit one existing draft ID under server policy. "
         "Do not automatically retry an unknown delivery result."))
     send.add_argument("--draft-id", required=True, type=_draft_id)
+    draft_status = commands.add_parser("draft-status", allow_abbrev=False, description=(
+        "Read metadata for one owned draft ID; does not send, retry or reconcile it."))
+    draft_status.add_argument("--draft-id", required=True, type=_draft_id)
     args = parser.parse_args(argv)
     arguments = {}
     if args.command in ("read-history", "search-history", "next-events", "create-draft"):
@@ -211,7 +222,7 @@ def main(argv=None):
                 arguments["query"] = args.query
             if args.all_topics:
                 arguments["all_topics"] = True
-    elif args.command == "send-draft":
+    elif args.command in ("send-draft", "draft-status"):
         arguments = {"draft_id": args.draft_id}
     elif args.command == "ack-event":
         arguments = {"event_id": args.event_id}
@@ -233,6 +244,13 @@ def main(argv=None):
                 print("Draft delivery is not confirmed; do not automatically retry.", file=sys.stderr)
             return 1
         return 0
+    except GatewayToolError:
+        print("Gateway tool reported an error", file=sys.stderr)
+        if args.command == "send-draft":
+            print("Inspect draft-status; do not automatically retry. This does not determine an earlier send outcome.", file=sys.stderr)
+        elif args.command == "create-draft":
+            print("Do not automatically retry create-draft; repeated requests can create different drafts.", file=sys.stderr)
+        return 1
     except (LocalClientError, ValueError, TypeError, UnicodeError, RecursionError):
         print("Local gateway command failed", file=sys.stderr)
         if args.command == "create-draft":

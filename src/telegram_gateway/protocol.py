@@ -22,7 +22,7 @@ CAPABILITIES_KEY = "io.modelcontextprotocol/clientCapabilities"
 CLIENT_KEY = "io.modelcontextprotocol/clientInfo"
 SERVER_KEY = "io.modelcontextprotocol/serverInfo"
 SERVER_INFO = {"name": "telegram-agent-gateway", "version": "0.2.0"}
-READ_TOOLS = {"ping", "status", "list_allowed_scopes", "read_history", "search_history"}
+READ_TOOLS = {"ping", "status", "list_allowed_scopes", "read_history", "search_history", "get_draft_status"}
 IDENTITY_ARGUMENTS = {"p", "principal", "agent_id", "owner", "authorization"}
 
 

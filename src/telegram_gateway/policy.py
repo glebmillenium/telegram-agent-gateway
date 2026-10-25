@@ -12,6 +12,7 @@ TOOL_PERMISSIONS = MappingProxyType({
     "ping": None, "status": None, "list_allowed_scopes": None,
     "read_history": "history", "search_history": "history", "next_events": "events", "ack_event": "events",
     "create_draft": "draft", "send_draft": "send", "create_forward_draft": "forward",
+    "get_draft_status": "send",
 })
 
 
@@ -95,4 +96,12 @@ class Policy:
     def tools_for(self, principal: VerifiedPrincipal) -> list[str]:
         principal_id = self._principal(principal)
         granted = frozenset(permission for permissions in self._grants[principal_id].values() for permission in permissions)
-        return [tool for tool, permission in TOOL_PERMISSIONS.items() if permission is None or permission in granted]
+        tools = [tool for tool, permission in TOOL_PERMISSIONS.items() if permission is None or permission in granted]
+        # Metadata requires both rights on an overlapping scope, not merely
+        # unrelated draft and send grants somewhere in the principal's catalog.
+        if "get_draft_status" in tools and not any(
+                draft.chat_id == send.chat_id and (draft.all_topics or send.all_topics or draft.topic_id == send.topic_id)
+                for draft in self.allowed_scopes(principal, "draft")
+                for send in self.allowed_scopes(principal, "send")):
+            tools.remove("get_draft_status")
+        return tools

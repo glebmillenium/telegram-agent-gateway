@@ -72,6 +72,9 @@ class GatewayRouter:
         return self.runtime.child_for(p).gateway.create_forward_draft(
             p, source_chat_id, message_id, chat_id, source_topic_id, topic_id, expires_in)
 
+    def get_draft_status(self, p, draft_id):
+        return self.runtime.child_for(p).gateway.get_draft_status(p, draft_id)
+
     async def send_draft(self, p, draft_id):
         return await self.runtime.call_for(p, lambda child: child.gateway.send_draft(p, draft_id))
 
