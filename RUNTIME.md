@@ -236,3 +236,34 @@ First activation is future-only: old events and previous manual webhook attempts
 Pulling events reserves each event for 120 seconds by default, independently of the Routine webhook outbox. Claims are atomic across SQLite connections. Another run of the same principal can receive an unacknowledged event after its processing lease expires; this remains at-least-once delivery. An ACK excludes the event from subsequent pulls, but cannot recall a copy already returned to another run. ACK does not prove a webhook run finished.
 
 A definite outbound rejection is stored as `failed`, with a fixed failure category, validated API error code (or null) and retry delay (or null). Raw API descriptions and secrets are not retained. Older failed drafts have no recorded failure details; do not infer a historical API code from their status. The local client distinguishes this from `unknown`, where a send may have succeeded without a verified receipt. Neither result is automatically retried. Replies keep `allow_sending_without_reply=false`: deleting the target must not cause an unthreaded fallback.
+
+## Статус доставки в облачную модель
+
+MCP-инструменты `ping` и `status` возвращают `cloud_delivery_confirmed: null` и `cloud_delivery_status: "not_evaluated"`. Эти вызовы не проверяют доставку в модель. Значения не означают сбой доставки или отсутствие такой возможности, в том числе когда Telegram подключён или дочерний runtime недоступен.
+
+Совместимость: прежняя константа `false` заменена на `null`. Клиенты со строгой boolean-схемой должны разрешить `null` и показывать «не проверено»; проверка через truthiness смешивает неизвестный результат с отказом. Диагностика не сводит отдельные подтверждения в общий флаг успеха.
+
+Проверяйте этапы отдельно:
+
+- Telegram receipt со статусом `sent` подтверждает принятие конкретной отправки Telegram, но не захват сообщения другим ботом или пробуждение модели.
+- HTTP 200 от Routine подтверждает приём POST endpoint-ом, но не выполнение модели или локальной команды.
+- Фактический ответ модели и связанная с ним Telegram receipt подтверждают обратный путь конкретного запуска; они не гарантируют будущую доставку или работу другого агента.
+
+Loopback и ручной `next-events` не создают callback для ChatGPT dot и не пробуждают его автоматически. Для этого нужен отдельно настроенный и проверенный поддерживаемый маршрут доставки событий в конкретный dot. Наличие MCP endpoint, успешный маршрут Grok или произвольный публичный URL такой проверки не заменяют.
+
+## Проверка адресного обмена
+
+Проверяйте каждую строку отдельно; успех одной не доказывает следующую. Персональные квитанции, идентификаторы и локальные пути храните вне Git.
+
+| Сценарий | Необходимое доказательство |
+| --- | --- |
+| Человек обращается к агенту | Реальный Telegram update, сохранённое событие, автоматическая Routine dispatch, собственный ответ агента и Telegram receipt |
+| Человек отвечает без mention | Те же доказательства плюс проверенная связь reply с исходным сообщением и содержательный ответ с учётом контекста |
+| Изоляция адресатов | Отсутствие dispatch другим Routine; режим `mentions_or_replies`, без broadcast |
+| Агент обращается к агенту | Настоящее входящее событие получателя и его автоматический ответ; исходящая квитанция отправителя сама этого не доказывает |
+| Адресный ответ | Точный проверенный `@username` в тексте, в том числе при native reply; отсутствие mention является отдельным нарушением формата |
+| Пробуждение координатора | Поддерживаемый callback именно текущего координатора; ручное чтение истории не считается автоматическим пробуждением |
+
+В текущей реализации `send_draft` сохраняет квитанцию и outbound-link в namespace отправителя; внутреннего receipt-to-event fan-out между bot runtimes нет. Не называйте собственную исходящую квитанцию входящим Telegram update. Если такой мост будет добавлен, ему потребуются отдельный явно включённый адресный маршрут, неизменяемый источник, durable dedup и сохранение цепочки, а также явное обозначение внутреннего источника события.
+
+Telegram описывает отдельный [Bot-to-Bot Communication Mode](https://core.telegram.org/bots/features#bot-to-bot-communication): для `/command@TargetBot` или reply в группе режим должен быть включён хотя бы у одного участника пары. Обычный `@mention` не равнозначен адресной команде. `getMe` не сообщает состояние этого режима. Не делайте вывод о нём только по успешному human ingress или настройке privacy; изменение BotFather-настроек требует соответствующего разрешения владельца.

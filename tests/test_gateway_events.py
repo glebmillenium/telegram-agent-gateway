@@ -233,6 +233,97 @@ async def test_secret_rotation_signs_with_old_and_new_during_bounded_window(setu
 
 
 @pytest.mark.asyncio
+async def test_same_key_refresh_preserves_rotation_deadline_and_prior_signature(setup):
+    alpha = setup.principals["alpha"]
+    subscription = await setup.hub.subscribe(alpha, setup.params())
+    await setup.hub.subscribe(alpha, setup.params(secret=SECRET2))
+    before = dict(setup.hub.db.execute("SELECT * FROM evt_subscriptions WHERE id=?",
+                                     (subscription["id"],)).fetchone())
+    setup.clock.now += 30
+    # Reopen storage to check persisted references, not only process-local state.
+    setup.hub.close()
+    setup.hub = setup.open()
+    await setup.hub.subscribe(alpha, setup.params(secret=SECRET2))
+    after = dict(setup.hub.db.execute("SELECT * FROM evt_subscriptions WHERE id=?",
+                                    (subscription["id"],)).fetchone())
+    assert after["secret_ref"] == before["secret_ref"]
+    assert after["previous_ref"] == before["previous_ref"]
+    assert after["rotate_until"] == before["rotate_until"]
+    assert len(setup.secret_store._values) == 2
+    setup.enqueue(event_id="evt_same_key_refresh")
+    assert (await setup.hub.deliver_due(alpha))["delivered"] == 1
+    _, body, headers = setup.receiver.events[-1]
+    assert len(set(headers["webhook-signature"].split())) == 2
+    for secret in (SECRET, SECRET2):
+        verify_signature(secret, body, headers, now=setup.clock(), replay_ids=set())
+
+    setup.clock.now = before["rotate_until"] + 1
+    await setup.hub.subscribe(alpha, setup.params(secret=SECRET2))
+    setup.enqueue(event_id="evt_original_window_elapsed")
+    assert (await setup.hub.deliver_due(alpha))["delivered"] == 1
+    _, body, headers = setup.receiver.events[-1]
+    assert len(headers["webhook-signature"].split()) == 1
+    verify_signature(SECRET2, body, headers, now=setup.clock(), replay_ids=set())
+    with pytest.raises(EventError):
+        verify_signature(SECRET, body, headers, now=setup.clock(), replay_ids=set())
+    assert len(setup.secret_store._values) == 1
+
+
+@pytest.mark.asyncio
+async def test_refresh_without_key_change_does_not_start_rotation(setup):
+    alpha = setup.principals["alpha"]
+    await setup.hub.subscribe(alpha, setup.params())
+    setup.clock.now += 20
+    await setup.hub.subscribe(alpha, setup.params())
+    setup.enqueue()
+    await setup.hub.deliver_due(alpha)
+    _, body, headers = setup.receiver.events[-1]
+    assert len(headers["webhook-signature"].split()) == 1
+    verify_signature(SECRET, body, headers, now=setup.clock(), replay_ids=set())
+    assert len(setup.secret_store._values) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("topic", [None, 9])
+async def test_subscription_schema_integer_numbers_have_one_identity_and_grant(setup, topic):
+    alpha = setup.principals["alpha"]
+    scope = {"chat_id": -100001, "topic_id": topic}
+    setup.allowed["alpha"] = [scope]
+    first = await setup.hub.subscribe(alpha, setup.params(scope))
+    equivalent = {"chat_id": -100001.0, "topic_id": float(topic) if topic else None}
+    second = await setup.hub.subscribe(alpha, setup.params(equivalent))
+    assert first["id"] == second["id"]
+    saved = json.loads(setup.hub.db.execute("SELECT arguments FROM evt_subscriptions").fetchone()[0])
+    assert type(saved["chat_id"]) is int
+    assert saved["topic_id"] is None or type(saved["topic_id"]) is int
+    assert setup.hub.status(alpha)["active_subscriptions"] == 1
+    with pytest.raises(EventError):
+        await setup.hub.subscribe(alpha, setup.params({"chat_id": -100002.0, "topic_id": equivalent["topic_id"]}))
+    params = setup.params(equivalent)
+    del params["delivery"]["secret"]
+    assert setup.hub.unsubscribe(alpha, params) == {}
+    assert setup.hub.status(alpha)["active_subscriptions"] == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field,value", [
+    ("chat_id", True), ("chat_id", False), ("chat_id", -100001.5),
+    ("chat_id", float("nan")), ("chat_id", float("inf")), ("chat_id", float("-inf")),
+    ("chat_id", "-100001"), ("chat_id", 0.0), ("chat_id", float(-(2**52)-1)),
+    ("topic_id", True), ("topic_id", False), ("topic_id", 9.5),
+    ("topic_id", float("nan")), ("topic_id", float("inf")), ("topic_id", "9"),
+    ("topic_id", 0.0), ("topic_id", float(2**31)),
+])
+async def test_invalid_schema_numbers_are_rejected_before_callback(setup, field, value):
+    scope = dict(SCOPE_A)
+    scope[field] = value
+    with pytest.raises(EventError):
+        await setup.hub.subscribe(setup.principals["alpha"], setup.params(scope))
+    assert setup.receiver.calls == []
+    assert setup.secret_store._values == {}
+
+
+@pytest.mark.asyncio
 async def test_cross_owner_unsubscribe_does_not_affect_subscription(setup):
     await setup.hub.subscribe(setup.principals["alpha"], setup.params())
     params = setup.params()

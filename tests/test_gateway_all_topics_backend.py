@@ -197,7 +197,7 @@ async def test_revoking_wildcard_blocks_stored_topic_history_events_and_export(s
     class Collector:
         def __init__(self):
             self.items = []
-        def enqueue(self, p, name, args, body, event_id):
+        def enqueue(self, p, name, args, body, event_id, *, occurred_at):
             self.items.append((args, body, event_id))
     hub = Collector()
     assert g.export_events(ps["kira"], hub) == {"exported": 1}
@@ -211,7 +211,7 @@ async def test_export_under_wildcard_grant_keeps_actual_topic_arguments(setup):
     class Collector:
         def __init__(self):
             self.items = []
-        def enqueue(self, p, name, args, body, event_id):
+        def enqueue(self, p, name, args, body, event_id, *, occurred_at):
             self.items.append((args, body, event_id))
     hub = Collector()
     assert g.export_events(ps["kira"], hub) == {"exported": 4}

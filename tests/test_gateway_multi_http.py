@@ -99,8 +99,18 @@ async def test_two_fake_bots_over_loopback_mcp2_and_cancelled_shutdown(tmp_path)
                 result = response.json()["result"]["structuredContent"]
                 assert result["status"] == "ok" and result["bot_reference"] == reference
                 assert result["backend"] == "fake" and result["telegram_connected"] is False
-                assert result["cloud_delivery_confirmed"] is False
+                assert result["cloud_delivery_confirmed"] is None
+                assert result["cloud_delivery_status"] == "not_evaluated"
                 assert "mcp-session-id" not in response.headers
+
+            statuses = await asyncio.gather(*(
+                client.post("/mcp", json=_request("status"), headers=_headers("status", credential))
+                for _, _, _, credential, _ in fixtures))
+            for response in statuses:
+                assert response.status_code == 200
+                result = response.json()["result"]["structuredContent"]
+                assert result["cloud_delivery_confirmed"] is None
+                assert result["cloud_delivery_status"] == "not_evaluated"
 
             histories = await asyncio.gather(*(
                 client.post("/mcp", json=_request("read_history", {"chat_id": chat, "topic_id": 7}),

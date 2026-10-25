@@ -230,7 +230,8 @@ class Gateway:
     def ping(self, p):
         self._identity(p)
         return {"status":"ok", "backend":"fake-injected", "telegram_connected":False,
-                "cloud_delivery_confirmed":False, "protocol":"2026-07-28"}
+                "cloud_delivery_confirmed":None, "cloud_delivery_status":"not_evaluated",
+                "protocol":"2026-07-28"}
 
     def status(self, p):
         owner = self._identity(p)
@@ -238,7 +239,8 @@ class Gateway:
         for row in self.store.db.execute("SELECT status,COUNT(*) n FROM gw_drafts WHERE owner=? GROUP BY status", (owner,)):
             counts[row["status"]] = row["n"]
         return {"principal":owner, "draft_counts":counts, "source":"captured-group-bot-updates",
-                "history_before_capture_available":False, "live_transport_configured":False}
+                "history_before_capture_available":False, "live_transport_configured":False,
+                "cloud_delivery_confirmed":None, "cloud_delivery_status":"not_evaluated"}
 
     def list_allowed_scopes(self, p):
         self._identity(p)
@@ -623,7 +625,10 @@ class Gateway:
             # MCP event schema stays unchanged; its eventId and task_id carry
             # the bot namespace, while storage/history retain the explicit tag.
             body.pop("bot_reference",None)
-            hub.enqueue(p,"telegram.message.created",self._scope_dict(scope),body,self._namespace(f"tg-{row['chat']}-{row['topic']}-{row['mid']}"))
+            # Preserve capture time when export is delayed; Telegram's original
+            # message creation time is not retained by this storage contract.
+            hub.enqueue(p,"telegram.message.created",self._scope_dict(scope),body,
+                        self._namespace(f"tg-{row['chat']}-{row['topic']}-{row['mid']}"),occurred_at=row["created"])
             self.store.db.execute("UPDATE gw_event_exports SET exported=1 WHERE event_id=? AND owner=?",(row["id"],p.id))
             count+=1
         return {"exported":count}

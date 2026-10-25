@@ -191,9 +191,17 @@ def _integer(value, minimum: int, maximum: int) -> bool:
     return type(value) is int and minimum <= value <= maximum
 
 
+def _schema_integer(value):
+    """JSON Schema integers include finite numbers with no fractional part."""
+    if type(value) is float and math.isfinite(value) and value.is_integer():
+        return int(value)
+    return value
+
+
 def _args(arguments) -> dict:
     arguments = _keys(arguments, {"chat_id", "topic_id", "all_topics"}, {"chat_id"})
-    chat_id, topic_id = arguments["chat_id"], arguments.get("topic_id")
+    chat_id = _schema_integer(arguments["chat_id"])
+    topic_id = _schema_integer(arguments.get("topic_id"))
     all_topics = arguments.get("all_topics", False)
     if not _integer(chat_id, -(2**52), -1):
         raise EventError("Only explicit group chat IDs are allowed")
@@ -559,19 +567,30 @@ class EventHub:
             if old is None and self.db.execute("SELECT COUNT(*) FROM evt_subscriptions WHERE owner=?", (owner,)).fetchone()[0] >= MAX_SUBSCRIPTIONS_PER_OWNER:
                 raise EventError("Subscription capacity reached")
             revision = old["revision"] + 1 if old else 1
-            secret_ref = sid + ":" + str(revision)
-            self.secret_store.put(secret_ref, secret)
-            previous_ref = old["secret_ref"] if old and old["active"] and old["expires"] > now else None
+            old_live = old is not None and old["active"] and old["expires"] > now
+            unchanged = old_live and hmac.compare_digest(
+                decode_secret(self.secret_store.get(old["secret_ref"])), decode_secret(secret))
+            if unchanged:
+                # Refreshing the same signing key is not a rotation. Preserve
+                # the previous key and its original deadline, never extend it.
+                secret_ref = old["secret_ref"]
+                previous_ref = old["previous_ref"] if old["rotate_until"] > now else None
+                rotate_until = old["rotate_until"] if previous_ref else 0
+            else:
+                secret_ref = sid + ":" + str(revision)
+                self.secret_store.put(secret_ref, secret)
+                previous_ref = old["secret_ref"] if old_live else None
+                rotate_until = now + 60 if previous_ref else 0
             self.db.execute("""INSERT INTO evt_subscriptions VALUES (?,?,?,?,?,?,?,?,?,?,?)
                 ON CONFLICT(id) DO UPDATE SET secret_ref=excluded.secret_ref,previous_ref=excluded.previous_ref,
                 rotate_until=excluded.rotate_until,expires=excluded.expires,active=1,revision=excluded.revision""",
                 (sid, owner, EVENT_NAME, _json(arguments), callback, secret_ref, previous_ref,
-                 now + 60 if previous_ref else 0, expires, 1, revision))
+                 rotate_until, expires, 1, revision))
             self.db.execute("COMMIT")
         except BaseException:
             self.db.execute("ROLLBACK")
             raise
-        if old and old["previous_ref"]:
+        if old and old["previous_ref"] and old["previous_ref"] != previous_ref:
             self.secret_store.delete(old["previous_ref"])
         return {"id": sid, "refreshBefore": datetime.fromtimestamp(expires, timezone.utc).isoformat(), "cursor": None, "truncated": False}
 

@@ -33,7 +33,8 @@ class GatewayRouter:
         child = self.runtime.children.get(reference)
         if child is None:
             return {"status": "unavailable", "bot_reference": reference,
-                    "telegram_connected": False, "cloud_delivery_confirmed": False,
+                    "telegram_connected": False, "cloud_delivery_confirmed": None,
+                    "cloud_delivery_status": "not_evaluated",
                     "protocol": "2026-07-28"}
         return {**child.gateway.ping(p), "bot_reference": reference}
 
@@ -42,7 +43,8 @@ class GatewayRouter:
         child = self.runtime.children.get(reference)
         if child is None:
             return {"principal": p.id, "bot_reference": reference, "state": "unavailable",
-                    "telegram_connected": False, "cloud_delivery_confirmed": False}
+                    "telegram_connected": False, "cloud_delivery_confirmed": None,
+                    "cloud_delivery_status": "not_evaluated"}
         return {**child.gateway.status(p), "bot_reference": reference}
 
     def list_allowed_scopes(self, p):

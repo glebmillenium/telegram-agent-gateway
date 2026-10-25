@@ -114,7 +114,7 @@ class RuntimeGateway(Gateway):
         result = super().status(p)
         result.update(mode=self.mode, live_transport_configured=self.mode == "live",
                       outbound_enabled=self.outbound_enabled, poll_state=self.poll_state,
-                      last_poll_at=self.last_poll_at, cloud_delivery_confirmed=False,
+                      last_poll_at=self.last_poll_at,
                       health=self._health(), status_write_state=self.status_write_state)
         return result
 

@@ -1,6 +1,7 @@
 import asyncio
 import json
 import sqlite3
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -266,7 +267,7 @@ def test_state_inside_checkout_rejected():
 
 @pytest.mark.asyncio
 async def test_fake_protocol_end_to_end_events_and_owner_send(setup,tmp_path):
-    g,w,auth,a,b,_=setup
+    g,w,auth,a,b,now=setup
     deliveries=[]
     async def receiver(target,body,headers):
         obj=json.loads(body)
@@ -295,10 +296,14 @@ async def test_fake_protocol_end_to_end_events_and_owner_send(setup,tmp_path):
     assert "result" in subscribed,subscribed
     w.updates=[raw(1,text="fake protocol event"),raw(2,chat=-1002,topic=7,text="BPM private")]
     await g.poll_once()
+    captured_at = now[0]
+    now[0] += 40
     assert g.export_events(a,hub)=={"exported":1}
     await hub.deliver_due(principal=a)
     assert len(deliveries)==1
     assert json.loads(deliveries[0][1])["data"]["text"]=="fake protocol event"
+    assert json.loads(deliveries[0][1])["timestamp"] == datetime.fromtimestamp(captured_at, timezone.utc).isoformat()
+    assert int(deliveries[0][2]["webhook-timestamp"]) == int(now[0])
     assert "webhook-signature" in deliveries[0][2]
     assert "result" in await rpc("events/unsubscribe",{k:v for k,v in sub.items() if k!="delivery"}|{"delivery":{"mode":"webhook","url":sub["delivery"]["url"]}})
     assert len(w.sends)==0
@@ -330,7 +335,8 @@ async def test_same_chat_and_message_ids_have_separate_tasks_payloads_and_export
     class Collector:
         def __init__(self):
             self.items = {}
-        def enqueue(self, principal, event_name, args, body, event_id):
+        def enqueue(self, principal, event_name, args, body, event_id, *, occurred_at):
+            assert occurred_at == 1000.0
             key = (principal.id, event_id)
             assert key not in self.items, "cross-bot event dedup collision"
             self.items[key] = body
