@@ -229,3 +229,10 @@ A saved Routine credential does not activate event delivery. An enabled `grok_bo
 Only captured, authorized messages addressed to the route's exact Telegram username (case-insensitive, including `/command@username`) or replies to its own confirmed gateway outbound message are eligible. Reply lookup is scoped to the same principal, chat and topic. Unaddressed messages, self-echo, forwarded/anonymous/via-bot content do not wake a Routine. A mention selects a recipient; it never authenticates a sender or grants permissions. The filter runs again before dispatch. Existing rate, conversation-chain, authorization and outbox dedup checks remain in force.
 
 First activation is future-only: old events and previous manual webhook attempts are not replayed. An HTTP 200 confirms acceptance by the Routine endpoint, not model execution, a local client command, or a Telegram reply. Verify those stages independently with a new owner-authored addressed message. The operator must not synthesize that human message or replace the receiving agent's response.
+
+
+## Event processing and send outcomes
+
+Pulling events reserves each event for 120 seconds by default, independently of the Routine webhook outbox. Claims are atomic across SQLite connections. Another run of the same principal can receive an unacknowledged event after its processing lease expires; this remains at-least-once delivery. An ACK excludes the event from subsequent pulls, but cannot recall a copy already returned to another run. ACK does not prove a webhook run finished.
+
+A definite outbound rejection is stored as `failed`, with a fixed failure category, validated API error code (or null) and retry delay (or null). Raw API descriptions and secrets are not retained. Older failed drafts have no recorded failure details; do not infer a historical API code from their status. The local client distinguishes this from `unknown`, where a send may have succeeded without a verified receipt. Neither result is automatically retried. Replies keep `allow_sending_without_reply=false`: deleting the target must not cause an unthreaded fallback.

@@ -225,7 +225,12 @@ def main(argv=None):
         # invalid JSON through a final textual replacement.
         print("{}" if bearer in encoded else encoded)
         if args.command == "send-draft" and result.get("status") != "sent":
-            print("Draft delivery is not confirmed; do not automatically retry.", file=sys.stderr)
+            if result.get("status") == "failed":
+                print("Gateway rejected the draft; no successful delivery was recorded. Do not automatically retry.", file=sys.stderr)
+            elif result.get("status") == "unknown":
+                print("Draft delivery outcome is unknown; do not automatically retry.", file=sys.stderr)
+            else:
+                print("Draft delivery is not confirmed; do not automatically retry.", file=sys.stderr)
             return 1
         return 0
     except (LocalClientError, ValueError, TypeError, UnicodeError, RecursionError):

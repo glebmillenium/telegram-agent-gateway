@@ -97,7 +97,7 @@ class StateStore:
         CREATE TABLE IF NOT EXISTS gw_drafts(
           id TEXT PRIMARY KEY,owner TEXT,body TEXT NOT NULL,digest TEXT NOT NULL,
           status TEXT NOT NULL,expires REAL,created REAL,consumed REAL,
-          receipt TEXT,approval_owner INTEGER,approval_message INTEGER);
+          receipt TEXT,approval_owner INTEGER,approval_message INTEGER,failure TEXT);
         CREATE TABLE IF NOT EXISTS gw_challenges(
           owner TEXT,draft TEXT UNIQUE,chat INTEGER,topic INTEGER,message_id INTEGER,
           PRIMARY KEY(chat,topic,message_id));
@@ -110,6 +110,10 @@ class StateStore:
           draft TEXT PRIMARY KEY,owner TEXT NOT NULL,policy TEXT NOT NULL,digest TEXT NOT NULL,
           conversation TEXT NOT NULL,operation TEXT UNIQUE NOT NULL,created REAL NOT NULL);
         ''')
+        # Additive migration: historical failures remain unknown in detail.
+        with self.transaction() as db:
+            if "failure" not in {row[1] for row in db.execute("PRAGMA table_info(gw_drafts)")}:
+                db.execute("ALTER TABLE gw_drafts ADD COLUMN failure TEXT")
 
     @contextmanager
     def transaction(self):
@@ -131,7 +135,7 @@ class Gateway:
     def __init__(self, store, policy, principals, bot, *, owner_verifier=None,
                  clock=time.time, event_ttl=3600, max_chain_depth=4, max_chain_steps=8,
                  chain_ttl=900, max_events_per_minute=60, max_sends_per_minute=10,
-                 bot_reference=None, bot_id=None, standing_send=None):
+                 bot_reference=None, bot_id=None, standing_send=None, event_lease_seconds=120):
         try:
             self.bot_reference = None if bot_reference is None else validate_bot_name(bot_reference)
         except LocalSecretsError:
@@ -141,6 +145,7 @@ class Gateway:
         self.principals = tuple(principals)
         self.owner_verifier, self.clock = owner_verifier, clock
         self.event_ttl, self.max_chain_depth = event_ttl, max_chain_depth
+        self.event_lease_seconds = integer(event_lease_seconds, 1, 3600)
         self.max_chain_steps, self.chain_ttl = max_chain_steps, chain_ttl
         self.max_events_per_minute, self.max_sends_per_minute = max_events_per_minute, max_sends_per_minute
         if standing_send is not None:
@@ -345,7 +350,7 @@ class Gateway:
                             args+(now,now,now,limit)).fetchall()
             for row in rows:
                 attempts=row["attempts"]+1
-                wait=min(300,2**attempts)
+                wait=self.event_lease_seconds  # Processing lease, not a short retry backoff.
                 db.execute("UPDATE gw_events SET status='claimed',attempts=?,claimed_until=?,available=? WHERE id=?",(attempts,now+wait,now+wait,row["id"]))
                 result.append({"event_id":row["id"],"attempt":attempts,"data":json.loads(row["body"])})
         return {"events":result,"delivery":"at-least-once within expiry and retry limit"}
@@ -518,9 +523,20 @@ class Gateway:
             try:
                 receipt=await self.bot.send_message(chat_id=body["chat_id"],topic_id=body["topic_id"],text=body["text"],
                     operation_id=self._namespace(draft_id),reply_to_message_id=body["reply_to_message_id"],attachments=tuple(body["attachments"]))
-            except BotRejected:
-                self.store.db.execute("UPDATE gw_drafts SET status='failed' WHERE id=?",(draft_id,))
-                return {"status":"failed","retry":"requires new reviewed draft"}
+            except BotRejected as error:
+                code = getattr(error, "api_error_code", None)
+                if type(code) is not int or not 400 <= code <= 599:
+                    code = None
+                retry_after = getattr(error, "retry_after", None)
+                if type(retry_after) is not int or not 1 <= retry_after <= 86400:
+                    retry_after = None
+                # Persist only fixed categories and numbers, never API descriptions.
+                failure = {"kind": "telegram_rejected" if code is not None else "rejected_without_api_code",
+                           "api_error_code": code, "retry_after_seconds": retry_after}
+                self.store.db.execute("UPDATE gw_drafts SET status='failed',failure=? WHERE id=?",
+                                      (canonical(failure),draft_id))
+                return {"status":"failed", "failure":failure,
+                        "retry":"no automatic resend; inspect failure before creating another draft"}
             except BaseException as error:
                 # Cancellation, timeout and unknown transport errors can follow a successful remote send.
                 self.store.db.execute("UPDATE gw_drafts SET status='unknown' WHERE id=?",(draft_id,))

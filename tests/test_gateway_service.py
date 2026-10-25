@@ -82,7 +82,7 @@ async def test_queue_redelivery_ack_cross_owner_expiry_and_revocation(setup):
     event=g.next_events(a,-1001)["events"][0]
     assert not g.next_events(a,-1001)["events"]
     with pytest.raises(GatewayDenied): g.ack_event(b,event["event_id"])
-    now[0]+=3
+    now[0]+=g.event_lease_seconds+1
     again=g.next_events(a,-1001)["events"][0]
     assert again["event_id"]==event["event_id"] and again["attempt"]==2
     g.ack_event(a,event["event_id"])

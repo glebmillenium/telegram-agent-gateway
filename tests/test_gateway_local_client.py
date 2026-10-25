@@ -251,7 +251,10 @@ def test_unconfirmed_send_prints_redacted_result_and_never_retries(auth_file, mo
     assert client_module.main(["--auth-file", str(auth_file), "send-draft", "--draft-id", DRAFT_ID]) == 1
     output = capsys.readouterr()
     assert json.loads(output.out) == {"status": status, "receipt": {"echo": "[REDACTED]"}}
-    assert output.err == "Draft delivery is not confirmed; do not automatically retry.\n"
+    expected = {"failed": "Gateway rejected the draft; no successful delivery was recorded. Do not automatically retry.\n",
+                "unknown": "Draft delivery outcome is unknown; do not automatically retry.\n"}.get(status,
+                "Draft delivery is not confirmed; do not automatically retry.\n")
+    assert output.err == expected
     assert len(calls) == len(options) == 1
 
 
