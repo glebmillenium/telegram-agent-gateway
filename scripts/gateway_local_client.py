@@ -218,7 +218,9 @@ def main(argv=None):
     try:
         bearer = _load_bearer(args.auth_file)
         result = _call(_TOOLS[args.command], arguments, bearer)
-        encoded = json.dumps(result, ensure_ascii=False, allow_nan=False)
+        # Windows redirected stdout may use a legacy code page. ASCII JSON
+        # preserves Unicode on decode without failing after a successful mutation.
+        encoded = json.dumps(result, ensure_ascii=True, allow_nan=False)
         # Guard serializer-generated escape sequences too, without emitting
         # invalid JSON through a final textual replacement.
         print("{}" if bearer in encoded else encoded)

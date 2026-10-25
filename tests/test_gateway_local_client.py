@@ -371,3 +371,34 @@ def test_new_commands_have_no_automatic_retry_on_unknown_network_result(auth_fil
     output = capsys.readouterr()
     assert output.out == "" and output.err == "Local gateway command failed\n"
     assert len(requests) == len(options) == 1
+
+
+
+@pytest.mark.parametrize("encoding", ["cp1251", "cp866", "ascii"])
+@pytest.mark.parametrize("command", ["create-draft", "send-draft", "read-history"])
+def test_unicode_result_survives_legacy_stdout_without_false_failure_or_retry(
+        auth_file, monkeypatch, capsys, encoding, command):
+    import io
+
+    calls = []
+    result = {"status": "sent" if command == "send-draft" else "pending-scoped-send",
+              "draft": {"draft_id": DRAFT_ID, "text": "\u041f\u0440\u0438\u0432\u0435\u0442 \u2192 \U0001f44b"},
+              "receipt": {"message_id": 123}, "echo": TOKEN}
+    def handler(request):
+        calls.append(request)
+        return success(result)
+    mock_client(monkeypatch, handler)
+    raw = io.BytesIO()
+    output = io.TextIOWrapper(raw, encoding=encoding, errors="strict")
+    monkeypatch.setattr(client_module.sys, "stdout", output)
+    arguments = ["--chat-id", "-1001", "--unthreaded"]
+    if command == "create-draft":
+        arguments += ["--text", "synthetic draft"]
+    elif command == "send-draft":
+        arguments = ["--draft-id", DRAFT_ID]
+    code = client_module.main(["--auth-file", str(auth_file), command, *arguments])
+    output.flush()
+    emitted = raw.getvalue().decode(encoding)
+    assert code == 0 and len(calls) == 1
+    assert json.loads(emitted) == {**result, "echo": "[REDACTED]"}
+    assert TOKEN not in emitted and capsys.readouterr().err == ""
