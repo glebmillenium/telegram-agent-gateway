@@ -24,9 +24,11 @@ _OPERATION = re.compile(r"[A-Za-z0-9_.:-]{1,128}\Z")
 class BotRejected(RuntimeError):
     """Definite validation/API rejection; no successful send is being claimed."""
 
-    def __init__(self, message: str = "Bot API request rejected", *, retry_after: int | None = None):
+    def __init__(self, message: str = "Bot API request rejected", *, retry_after: int | None = None,
+                 api_error_code: int | None = None):
         super().__init__(message)
         self.retry_after = retry_after
+        self.api_error_code = api_error_code if type(api_error_code) is int and 400 <= api_error_code <= 599 else None
 
 
 class BotUnavailable(RuntimeError):
@@ -112,6 +114,10 @@ class PollBatch:
     messages: tuple[InboundMessage, ...]
     next_offset: int
     received_count: int
+    discard_counts: tuple[tuple[str, int], ...] = (
+        ("non_message_update", 0), ("other_namespace", 0),
+        ("non_group_chat", 0), ("outside_scope", 0),
+    )
 
     @property
     def updates(self) -> tuple[InboundMessage, ...]:
@@ -172,13 +178,15 @@ class BotApiAdapter:
             retry_after = error.retry_after
             if type(retry_after) is not int or not 1 <= retry_after <= 86400:
                 retry_after = None
-            raise BotRejected("Bot polling rejected; cursor unchanged", retry_after=retry_after) from None
+            raise BotRejected("Bot polling rejected; cursor unchanged", retry_after=retry_after,
+                              api_error_code=error.api_error_code) from None
         except Exception:
             raise BotUnavailable("Bot polling unavailable; cursor unchanged") from None
         result = self._result(response, sending=False)
         if type(result) is not list or len(result) > limit:
             raise BotRejected("Invalid Telegram update batch")
         messages = []
+        discarded = {reason: 0 for reason, _ in PollBatch.discard_counts}
         next_offset = offset
         seen = set()
         for update in result:
@@ -191,6 +199,7 @@ class BotApiAdapter:
             # Previous bot subscriptions can briefly yield other update types.
             # Those are acknowledged only after the caller persists this batch.
             if "message" not in update:
+                discarded["non_message_update"] += 1
                 continue
             if set(update) != {"update_id", "message"}:
                 raise BotRejected("Ambiguous Telegram update envelope")
@@ -198,13 +207,16 @@ class BotApiAdapter:
             # Telegram documents these as independent chat namespaces even
             # when their numeric chat IDs collide with ordinary bot chats.
             if "business_connection_id" in message or "guest_query_id" in message:
+                discarded["other_namespace"] += 1
                 continue
             chat = _object(message.get("chat"), "Telegram chat")
             chat_id, topic_id = chat.get("id"), message.get("message_thread_id")
             if chat.get("type") not in {"group", "supergroup"}:
+                discarded["non_group_chat"] += 1
                 continue
             scope = _scope(chat_id, topic_id)
             if scope not in self.allowed_scopes and scope[0] not in self.allowed_all_topic_chats:
+                discarded["outside_scope"] += 1
                 continue  # Do not serialize, retain, or return forbidden text.
             if "is_topic_message" in message and (
                     type(message["is_topic_message"]) is not bool
@@ -243,7 +255,7 @@ class BotApiAdapter:
             ))
         # No cursor persistence occurs here. Caller commits messages/dedup/cursor
         # in one transaction under its fenced single-consumer lease.
-        return PollBatch(tuple(messages), next_offset, len(result))
+        return PollBatch(tuple(messages), next_offset, len(result), tuple(discarded.items()))
 
     @staticmethod
     def _result(response: Any, *, sending: bool) -> Any:
@@ -255,7 +267,8 @@ class BotApiAdapter:
             retry_after = retry.get("retry_after") if type(retry) is dict else None
             if type(retry_after) is not int or not 1 <= retry_after <= 86400:
                 retry_after = None
-            raise BotRejected("Bot API explicitly rejected request", retry_after=retry_after)
+            raise BotRejected("Bot API explicitly rejected request", retry_after=retry_after,
+                              api_error_code=response.get("error_code"))
         if "result" not in response:
             error = DeliveryUncertain if sending else BotRejected
             raise error("Incomplete Bot API response")

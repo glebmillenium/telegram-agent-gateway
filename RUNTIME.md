@@ -213,3 +213,10 @@ Runtime создаёт отдельные durable outbox/cursor для route и 
 ### Полное значение Authorization в локальном файле
 
 Ссылка `bearer_ref: {"local_webhook": "sample_routine"}` читает `webhooks.sample_routine` из приватного `secrets.local.json`. Запись содержит `url` и `authorization_header`: только полное значение заголовка, без имени `Authorization:`. Prefix `Bearer` автоматически не добавляется; сохраняется ровно введённое значение. Runtime сверяет URL с конкретным маршрутом до отправки ключа. Reference обязан совпадать с route ID; Telegram token refs остаются отдельными. Пустой пример не активирует маршрут. Прежние `env`/`file` refs сохраняют контракт Bearer-key.
+
+
+### Polling diagnostics without message contents
+
+Each bot writes `poll_diagnostics` to its local operator `runtime-status.json`. Counters reset when the process starts and include successful/failed polls, updates received in successfully committed batches, messages accepted, rows stored, and events created. `last_batch` records the request/committed offsets, counts of accepted human/bot senders and threaded messages, duplicate count, and fixed discard categories. It contains no text, sender/chat IDs, URLs or credentials and is not added to agent MCP responses.
+
+A successful empty batch means Telegram returned no updates in that particular poll; it does not prove that a user sent a test message, that an earlier message never existed, or that privacy changes are active inside an existing group. Nonzero discard counters localize adapter filtering; accepted rows without stored rows require policy/persistence inspection. Failed transactions do not publish committed counts or advance the cursor. A fixed error category and validated API error code retain failures across later successful polls: 409 identifies a Telegram conflict, 429 rate limiting. Raw errors are never logged. Do not start a second poller or reset offsets to diagnose a missing message.

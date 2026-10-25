@@ -366,7 +366,11 @@ class BotHTTPTransport:
                 retry_after = parameters.get("retry_after") if type(parameters) is dict else None
                 if not _integer(retry_after, 1, 86400):
                     retry_after = None
-                raise BotRejected("Telegram explicitly rejected request", retry_after=retry_after)
+                api_error_code = response.get("error_code")
+                if not _integer(api_error_code, 400, 599):
+                    api_error_code = status if _integer(status, 400, 599) else None
+                raise BotRejected("Telegram explicitly rejected request", retry_after=retry_after,
+                                  api_error_code=api_error_code)
             if status != 200 or response.get("ok") is not True or "result" not in response:
                 raise NetworkFailure("Unverified Telegram response")
             return response

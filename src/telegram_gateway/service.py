@@ -148,6 +148,8 @@ class Gateway:
             if type(standing_send) is not StandingSendPolicy:
                 raise GatewayDenied("Invalid standing policy")
         self.standing_send, self.bot_id = standing_send, bot_id
+        # Operator-only counters; never message bodies or unauthorized identities.
+        self.last_poll_stats = None
 
     def _bind_bot_namespace(self):
         """A per-bot store cannot be reused under another or omitted identity."""
@@ -240,13 +242,16 @@ class Gateway:
 
     async def poll_once(self):
         # Lock includes poll request AND atomic cursor commit. Never call getUpdates twice concurrently.
+        self.last_poll_stats = None
         with ProcessLock(self.store.path.with_suffix(".consumer.lock")):
             offset = int(self.store.db.execute("SELECT value FROM gw_meta WHERE key='cursor'").fetchone()[0])
             batch = await self.bot.poll(offset)
             now = self.clock()
+            stored = queued = duplicates = 0
             with self.store.transaction() as db:
                 for msg in batch.messages:
                     if db.execute("INSERT OR IGNORE INTO gw_seen VALUES(?)", (msg.update_id,)).rowcount == 0:
+                        duplicates += 1
                         continue
                     scope = self._scope(msg.chat_id, msg.topic_id)
                     # Approvals are recognized only on trusted poll ingestion, never through tools/call.
@@ -275,15 +280,27 @@ class Gateway:
                                 "provenance":("forwarded" if msg.forwarded else "anonymous" if msg.sender_chat
                                               else "via_bot" if (msg.via_bot or msg.business_origin or msg.guest_origin) else "bot" if msg.sender_is_bot else "human")})
                         # Event-only grants must not gain a queryable history through storage API.
-                        db.execute("INSERT OR IGNORE INTO gw_messages VALUES(?,?,?,?,?,?,?,?,?)",
+                        inserted = db.execute("INSERT OR IGNORE INTO gw_messages VALUES(?,?,?,?,?,?,?,?,?)",
                                    (p.id,scope.chat_id,topic,msg.message_id,canonical(body),task,depth,started,now))
+                        stored += inserted.rowcount
                         recent = db.execute("SELECT COUNT(*) FROM gw_events WHERE owner=? AND created>?", (p.id,now-60)).fetchone()[0]
                         if events and within_chain and recent < self.max_events_per_minute:
                             cursor = db.execute("INSERT OR IGNORE INTO gw_events(owner,chat,topic,mid,body,available,claimed_until,expires,created) VALUES(?,?,?,?,?,?,0,?,?)",
                                                 (p.id,scope.chat_id,topic,msg.message_id,canonical(body),now,now+self.event_ttl,now))
                             if cursor.rowcount:
+                                queued += 1
                                 db.execute("INSERT INTO gw_event_exports(event_id,owner) VALUES(?,?)", (cursor.lastrowid,p.id))
                 db.execute("UPDATE gw_meta SET value=? WHERE key='cursor'", (str(batch.next_offset),))
+            # Publish only after the messages/events/cursor transaction commits.
+            self.last_poll_stats = {
+                "offset_before": offset, "offset_after": batch.next_offset,
+                "updates_received": batch.received_count, "messages_accepted": len(batch.messages),
+                "message_rows_stored": stored, "event_rows_created": queued, "duplicates": duplicates,
+                "accepted_bot_senders": sum(m.sender_id is not None and m.sender_is_bot for m in batch.messages),
+                "accepted_human_senders": sum(not m.sender_is_bot for m in batch.messages),
+                "accepted_threaded": sum(m.topic_id is not None for m in batch.messages),
+                "discard_counts": dict(batch.discard_counts),
+            }
             return {"received":batch.received_count,"accepted":len(batch.messages),"next_offset":batch.next_offset}
 
     def read_history(self, p, chat_id, topic_id=None, limit=20, before_id=None, all_topics=False):

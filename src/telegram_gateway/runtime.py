@@ -10,13 +10,13 @@ from pathlib import Path
 import time
 
 from .auth import FakeAuthenticator, OwnerApprovalVerifier, PrincipalAuthority
-from .bot_api import BotApiAdapter, FakeBotTransport, BotRejected
+from .bot_api import BotApiAdapter, FakeBotTransport, BotRejected, BotUnavailable
 from .events import EventHub, SQLiteSecretStore, WebhookResponse
 from .policy import GatewayDenied, Scope
 from .protocol import Protocol, parse_jsonrpc
 from .runtime_auth import OAuthAuthenticator, StaticBearerAuthenticator
 from .runtime_config import RuntimeConfig, load_secret
-from .service import Gateway, ProcessLock, StateStore
+from .service import Gateway, ProcessLock, StateStore, ConsumerBusy
 
 
 class RuntimeBlocked(ValueError):
@@ -142,6 +142,13 @@ class Runtime:
         self.routine_sender, self.routine_resolver = routine_sender, routine_resolver
         self.routine_secret_loader = routine_secret_loader
         self.routine_sinks, self.routine_status = {}, {}
+        # Written only to the local operator status file, not agent MCP results.
+        self.poll_diagnostics = {
+            "started_at": time.time(), "successful_polls": 0, "failed_polls": 0,
+            "updates_received": 0, "messages_accepted": 0,
+            "message_rows_stored": 0, "event_rows_created": 0,
+            "allowed_updates": ["message"], "last_batch": None, "last_error": None,
+        }
 
     async def start(self):
         cfg = self.cfg
@@ -398,7 +405,7 @@ class Runtime:
                 "poll_state": self.gateway.poll_state if self.gateway else "not_started",
                 "health": self.gateway._health() if self.gateway else "starting",
                 "status_write_state": self.gateway.status_write_state if self.gateway else "not_started",
-                "dot_wakeup_verified": False}
+                "dot_wakeup_verified": False, "poll_diagnostics": self.poll_diagnostics}
         path = self.cfg.state_dir / "runtime-status.json"
         tmp = self.cfg.state_dir / "runtime-status.tmp"
         tmp.write_text(json.dumps(data), encoding="utf-8")
@@ -412,11 +419,28 @@ class Runtime:
                 await self.gateway.poll_once()
                 self.gateway.last_poll_at = time.time()
                 self.gateway.poll_state = "ok"
+                self.poll_diagnostics["successful_polls"] += 1
+                stats = self.gateway.last_poll_stats
+                self.poll_diagnostics["last_batch"] = stats
+                if stats is not None:
+                    for key in ("updates_received", "messages_accepted", "message_rows_stored", "event_rows_created"):
+                        self.poll_diagnostics[key] += stats[key]
                 backoff = 1
             except asyncio.CancelledError:
                 raise
             except Exception as error:
                 self.gateway.poll_state = "retrying"
+                self.poll_diagnostics["failed_polls"] += 1
+                code = getattr(error, "api_error_code", None)
+                if type(code) is not int or not 400 <= code <= 599:
+                    code = None
+                kind = ("consumer_busy" if isinstance(error, ConsumerBusy) else
+                        "telegram_conflict" if isinstance(error, BotRejected) and code == 409 else
+                        "rate_limited" if isinstance(error, BotRejected) and code == 429 else
+                        "rejected_or_invalid_update" if isinstance(error, BotRejected) else
+                        "transport_unavailable" if isinstance(error, BotUnavailable) else
+                        "storage_error" if isinstance(error, sqlite3.Error) else "internal_error")
+                self.poll_diagnostics["last_error"] = {"at": time.time(), "kind": kind, "api_error_code": code}
                 backoff = min(60, backoff * 2)
                 retry_after = getattr(error, "retry_after", None)
                 if type(retry_after) is not int or not 1 <= retry_after <= 86400:
