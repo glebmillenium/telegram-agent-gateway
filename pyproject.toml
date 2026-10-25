@@ -23,3 +23,6 @@ where = ["src"]
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["tests"]
+
+[tool.setuptools.exclude-package-data]
+"*" = ["profiles.local/*", "*/profiles.local/*", "*secrets.local.json", "*.local.md", "*.local.md.*", "secrets.local.json", "gateway.config.json", "*.session*", "*.sqlite*", "*.dpapi", ".env*"]

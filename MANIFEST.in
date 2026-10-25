@@ -1,0 +1,27 @@
+include secrets.example.json
+exclude secrets.local.json
+global-exclude secrets.local.json
+prune validation
+prune state
+prune secrets
+exclude codex.mock.toml
+exclude LOCAL_CODEX.md
+exclude SESSION_ISOLATION.md
+exclude VALIDATION.md
+exclude GATEWAY_VALIDATION.md
+exclude RUNTIME_VALIDATION.md
+exclude PUBLISHING_LOCAL.md
+global-exclude *.session* *.sqlite* *.dpapi *.log
+include gateway.config.example.json
+include gateway.multi.fake.json
+exclude gateway.config.json
+global-exclude gateway.config.json
+include gateway.all-topics.fake.json
+include MCP_COMPATIBILITY.md
+
+global-exclude *secrets.local.json *.local.md *.local.md.*
+exclude RESUME_GATEWAY.md
+
+prune profiles.local
+recursive-include prompts *.txt *.json *.md
+include scripts/render_agent_prompt.py

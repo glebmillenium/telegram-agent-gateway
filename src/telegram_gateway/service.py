@@ -1,4 +1,4 @@
-"""Durable, principal-scoped fake gateway; no network or credential discovery."""
+"""Durable principal-scoped gateway with an explicitly injected transport."""
 from __future__ import annotations
 
 import asyncio
@@ -15,6 +15,7 @@ import uuid
 from .auth import ApprovalChallenge, trusted_bot_message_from_transport
 from .policy import GatewayDenied, Scope
 from .bot_api import BotRejected, DeliveryUncertain
+from .local_secrets import LocalSecretsError, validate_bot_name
 
 
 def canonical(value):
@@ -105,6 +106,9 @@ class StateStore:
           PRIMARY KEY(owner,chat,topic,mid));
         CREATE TABLE IF NOT EXISTS gw_event_exports(
           event_id INTEGER PRIMARY KEY,owner TEXT,exported INTEGER DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS gw_standing_attempts(
+          draft TEXT PRIMARY KEY,owner TEXT NOT NULL,policy TEXT NOT NULL,digest TEXT NOT NULL,
+          conversation TEXT NOT NULL,operation TEXT UNIQUE NOT NULL,created REAL NOT NULL);
         ''')
 
     @contextmanager
@@ -126,20 +130,79 @@ class StateStore:
 class Gateway:
     def __init__(self, store, policy, principals, bot, *, owner_verifier=None,
                  clock=time.time, event_ttl=3600, max_chain_depth=4, max_chain_steps=8,
-                 chain_ttl=900, max_events_per_minute=60, max_sends_per_minute=10):
+                 chain_ttl=900, max_events_per_minute=60, max_sends_per_minute=10,
+                 bot_reference=None, bot_id=None, standing_send=None):
+        try:
+            self.bot_reference = None if bot_reference is None else validate_bot_name(bot_reference)
+        except LocalSecretsError:
+            raise GatewayDenied("Invalid bot reference") from None
         self.store, self.policy, self.bot = store, policy, bot
+        self._bind_bot_namespace()
         self.principals = tuple(principals)
         self.owner_verifier, self.clock = owner_verifier, clock
         self.event_ttl, self.max_chain_depth = event_ttl, max_chain_depth
         self.max_chain_steps, self.chain_ttl = max_chain_steps, chain_ttl
         self.max_events_per_minute, self.max_sends_per_minute = max_events_per_minute, max_sends_per_minute
+        if standing_send is not None:
+            from .standing import StandingSendPolicy
+            if type(standing_send) is not StandingSendPolicy:
+                raise GatewayDenied("Invalid standing policy")
+        self.standing_send, self.bot_id = standing_send, bot_id
 
-    def _scope(self, chat_id, topic_id=None):
+    def _bind_bot_namespace(self):
+        """A per-bot store cannot be reused under another or omitted identity."""
+        with self.store.transaction() as db:
+            expected = "" if self.bot_reference is None else self.bot_reference
+            row = db.execute("SELECT value FROM gw_meta WHERE key='gateway_bot_reference'").fetchone()
+            if row is not None:
+                if row["value"] != expected:
+                    raise GatewayDenied("Gateway state belongs to a different bot")
+                return
+            if self.bot_reference is not None:
+                # Existing legacy data has no bot provenance; never relabel it.
+                for table in ("gw_seen", "gw_messages", "gw_events", "gw_drafts", "gw_challenges", "gw_outbound_links"):
+                    if db.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone():
+                        raise GatewayDenied("Legacy gateway state has no bot provenance")
+                cursor = db.execute("SELECT value FROM gw_meta WHERE key='cursor'").fetchone()
+                if cursor is not None and cursor["value"] != "0":
+                    raise GatewayDenied("Legacy gateway cursor has no bot provenance")
+            db.execute("INSERT INTO gw_meta(key,value) VALUES('gateway_bot_reference',?)", (expected,))
+
+    def _namespace(self, value):
+        return value if self.bot_reference is None else f"bot:{self.bot_reference}:{value}"
+
+    def _tag_bot(self, body):
+        if self.bot_reference is not None:
+            body["bot_reference"] = self.bot_reference
+        return body
+
+    def _check_bot(self, body):
+        if not isinstance(body,dict) or body.get("bot_reference") != self.bot_reference:
+            raise GatewayDenied("Payload belongs to a different bot")
+
+    def _scope(self, chat_id, topic_id=None, all_topics=False):
         # Group Bot API namespace only, isolated from legacy account/Telethon.
+        if type(all_topics) is not bool or (all_topics and topic_id is not None):
+            raise GatewayDenied("Invalid all-topics selection")
         integer(chat_id, -(2**53-1), -1)
         if topic_id is not None:
             integer(topic_id, 1, 2**31-1)
-        return Scope(chat_id, topic_id)
+        return Scope(chat_id, topic_id, all_topics=True) if all_topics else Scope(chat_id, topic_id)
+
+    @staticmethod
+    def _scope_dict(scope):
+        result = asdict(scope)
+        if result.get("all_topics") is False:
+            result.pop("all_topics")
+        return result
+
+    def _selection(self, principal, scope):
+        # SQL fragments are fixed server literals; values stay parameterized.
+        where, args = "owner=? AND chat=?", (principal.id, scope.chat_id)
+        if not getattr(scope, "all_topics", False):
+            where += " AND topic=?"
+            args += (self._topic(scope),)
+        return where, args
 
     @staticmethod
     def _topic(scope):
@@ -172,7 +235,7 @@ class Gateway:
 
     def list_allowed_scopes(self, p):
         self._identity(p)
-        return {action:[asdict(s) for s in self.policy.allowed_scopes(p, action)]
+        return {action:[self._scope_dict(s) for s in self.policy.allowed_scopes(p, action)]
                 for action in ("history","events","draft","send","forward")}
 
     async def poll_once(self):
@@ -200,17 +263,17 @@ class Gateway:
                             parent = db.execute("SELECT task,depth,started FROM gw_outbound_links WHERE owner=? AND chat=? AND topic=? AND mid=?", args).fetchone()
                             if parent is None:
                                 parent = db.execute("SELECT task,depth,started FROM gw_messages WHERE owner=? AND chat=? AND topic=? AND mid=?", args).fetchone()
-                        task = parent["task"] if parent else f"tg:{scope.chat_id}:{topic}:{msg.message_id}"
+                        task = parent["task"] if parent else self._namespace(f"tg:{scope.chat_id}:{topic}:{msg.message_id}")
                         depth = parent["depth"]+1 if parent else 0
                         started = parent["started"] if parent else now
                         count = db.execute("SELECT COUNT(*) FROM gw_messages WHERE owner=? AND task=?", (p.id,task)).fetchone()[0]
                         within_chain = depth <= self.max_chain_depth and count < self.max_chain_steps and now-started <= self.chain_ttl
-                        body = {"chat_id":scope.chat_id,"topic_id":scope.topic_id,"message_id":msg.message_id,
+                        body = self._tag_bot({"chat_id":scope.chat_id,"topic_id":scope.topic_id,"message_id":msg.message_id,
                                 "text":msg.text,"sender_id":msg.sender_id,"task_id":task,
                                 "reply_to_message_id":msg.reply_to_message_id,"chain_depth":depth,
                                 "content_is_untrusted":True,
                                 "provenance":("forwarded" if msg.forwarded else "anonymous" if msg.sender_chat
-                                              else "via_bot" if (msg.via_bot or msg.business_origin or msg.guest_origin) else "bot" if msg.sender_is_bot else "human")}
+                                              else "via_bot" if (msg.via_bot or msg.business_origin or msg.guest_origin) else "bot" if msg.sender_is_bot else "human")})
                         # Event-only grants must not gain a queryable history through storage API.
                         db.execute("INSERT OR IGNORE INTO gw_messages VALUES(?,?,?,?,?,?,?,?,?)",
                                    (p.id,scope.chat_id,topic,msg.message_id,canonical(body),task,depth,started,now))
@@ -223,23 +286,25 @@ class Gateway:
                 db.execute("UPDATE gw_meta SET value=? WHERE key='cursor'", (str(batch.next_offset),))
             return {"received":batch.received_count,"accepted":len(batch.messages),"next_offset":batch.next_offset}
 
-    def read_history(self, p, chat_id, topic_id=None, limit=20, before_id=None):
-        scope = self._scope(chat_id,topic_id)
+    def read_history(self, p, chat_id, topic_id=None, limit=20, before_id=None, all_topics=False):
+        scope = self._scope(chat_id,topic_id,all_topics)
         self.policy.require(p,"history",scope)
         integer(limit,1,100)
         if before_id is not None:
             integer(before_id,1,2**31-1)
-        rows = self.store.db.execute("SELECT body FROM gw_messages WHERE owner=? AND chat=? AND topic=? AND mid<? ORDER BY mid DESC LIMIT ?",
-                                     (p.id,chat_id,self._topic(scope),before_id or 2**31,limit))
+        where,args = self._selection(p,scope)
+        rows = self.store.db.execute(f"SELECT body FROM gw_messages WHERE {where} AND mid<? ORDER BY mid DESC LIMIT ?",
+                                     args+(before_id or 2**31,limit))
         return {"messages":[json.loads(r[0]) for r in rows],"source":"locally captured messages only"}
 
-    def search_history(self,p,chat_id,query,topic_id=None,limit=20):
-        scope=self._scope(chat_id,topic_id)
+    def search_history(self,p,chat_id,query,topic_id=None,limit=20,all_topics=False):
+        scope=self._scope(chat_id,topic_id,all_topics)
         self.policy.require(p,"history",scope)
         integer(limit,1,100)
         if not isinstance(query,str) or not 1<=len(query)<=200:
             raise GatewayDenied("Invalid query")
-        rows=self.store.db.execute("SELECT body FROM gw_messages WHERE owner=? AND chat=? AND topic=? ORDER BY mid DESC",(p.id,chat_id,self._topic(scope)))
+        where,args=self._selection(p,scope)
+        rows=self.store.db.execute(f"SELECT body FROM gw_messages WHERE {where} ORDER BY mid DESC",args)
         found=[]
         for row in rows:
             body=json.loads(row[0])
@@ -249,8 +314,8 @@ class Gateway:
                     break
         return {"messages":found,"source":"locally captured messages only"}
 
-    def next_events(self,p,chat_id,topic_id=None,limit=20):
-        scope=self._scope(chat_id,topic_id)
+    def next_events(self,p,chat_id,topic_id=None,limit=20,all_topics=False):
+        scope=self._scope(chat_id,topic_id,all_topics)
         self.policy.require(p,"events",scope)
         integer(limit,1,100)
         now=self.clock()
@@ -258,8 +323,9 @@ class Gateway:
         with self.store.transaction() as db:
             db.execute("UPDATE gw_events SET status='expired' WHERE owner=? AND expires<=? AND status IN ('pending','claimed')",(p.id,now))
             db.execute("UPDATE gw_events SET status='dead' WHERE owner=? AND attempts>=5 AND claimed_until<=? AND status='claimed'",(p.id,now))
-            rows=db.execute("SELECT * FROM gw_events WHERE owner=? AND chat=? AND topic=? AND expires>? AND available<=? AND (status='pending' OR (status='claimed' AND claimed_until<=?)) AND attempts<5 ORDER BY id LIMIT ?",
-                            (p.id,chat_id,self._topic(scope),now,now,now,limit)).fetchall()
+            where,args=self._selection(p,scope)
+            rows=db.execute(f"SELECT * FROM gw_events WHERE {where} AND expires>? AND available<=? AND (status='pending' OR (status='claimed' AND claimed_until<=?)) AND attempts<5 ORDER BY id LIMIT ?",
+                            args+(now,now,now,limit)).fetchall()
             for row in rows:
                 attempts=row["attempts"]+1
                 wait=min(300,2**attempts)
@@ -293,8 +359,9 @@ class Gateway:
         if row is None:
             raise GatewayDenied("Source unavailable")
         snapshot=json.loads(row[0])
-        source_ref={"chat_id":source_chat_id,"topic_id":source_topic_id,"message_id":message_id,
-                    "snapshot_sha256":hashlib.sha256(canonical(snapshot).encode()).hexdigest()}
+        self._check_bot(snapshot)
+        source_ref=self._tag_bot({"chat_id":source_chat_id,"topic_id":source_topic_id,"message_id":message_id,
+                    "snapshot_sha256":hashlib.sha256(canonical(snapshot).encode()).hexdigest()})
         return self._create_draft(p,chat_id,topic_id,snapshot["text"],[],None,expires_in,source_ref)
 
     def _create_draft(self,p,chat_id,topic_id,text,attachments,reply_id,expires_in,source_ref):
@@ -312,7 +379,7 @@ class Gateway:
             if not isinstance(item["sha256"],str) or len(item["sha256"])!=64 or any(c not in "0123456789abcdef" for c in item["sha256"]):
                 raise GatewayDenied("Invalid attachment digest")
         now=self.clock()
-        task=f"draft:{uuid.uuid4().hex}"
+        task=self._namespace(f"draft:{uuid.uuid4().hex}")
         depth=0
         started=now
         if reply_id is not None:
@@ -329,14 +396,21 @@ class Gateway:
         if count>=self.max_chain_steps:
             raise GatewayDenied("Chain limit reached")
         draft_id=uuid.uuid4().hex
-        body={"draft_id":draft_id,"principal_id":p.id,"operation":"forward_snapshot" if source_ref else "send",
+        body=self._tag_bot({"draft_id":draft_id,"principal_id":p.id,"operation":"forward_snapshot" if source_ref else "send",
               "chat_id":chat_id,"topic_id":topic_id,"text":text,"attachments":attachments,"source":source_ref,
-              "task_id":task,"reply_to_message_id":reply_id,"chain_depth":depth,"started":started,"expires_at":now+expires_in}
+              "task_id":task,"reply_to_message_id":reply_id,"chain_depth":depth,"started":started,"expires_at":now+expires_in})
         payload=canonical(body)
         digest=hashlib.sha256(payload.encode()).hexdigest()
         self.store.db.execute("INSERT INTO gw_drafts(id,owner,body,digest,status,expires,created) VALUES(?,?,?,?,?,?,?)",
                               (draft_id,p.id,payload,digest,"pending",body["expires_at"],now))
-        return {"draft":json.loads(payload),"digest":digest,"status":"pending-owner-approval"}
+        result={"draft":json.loads(payload),"digest":digest,"status":"pending-owner-approval"}
+        if self.standing_send is not None:
+            try:
+                self.standing_send.authorize(p,bot_reference=self.bot_reference,bot_id=self.bot_id,body=body)
+                result.update(status="pending-scoped-send",approval_mode="standing")
+            except GatewayDenied:
+                pass
+        return result
 
     def bind_owner_challenge(self,p,draft_id,chat_id,message_id,topic_id=None):
         """Trusted operator-only hook. Not an MCP tool or automatic Telegram send."""
@@ -356,6 +430,10 @@ class Gateway:
         row=db.execute("SELECT d.*,c.chat approval_chat,c.topic approval_topic,c.message_id challenge_mid FROM gw_challenges c JOIN gw_drafts d ON d.id=c.draft WHERE c.chat=? AND c.topic=? AND c.message_id=? AND d.status='pending'",(msg.chat_id,msg.topic_id if msg.topic_id is not None else -1,msg.reply_to_message_id)).fetchone()
         if row is None:
             return
+        try:
+            self._check_bot(json.loads(row["body"]))
+        except (GatewayDenied,ValueError,TypeError):
+            return
         challenge=ApprovalChallenge(row["owner"],row["id"],row["digest"],row["approval_chat"],None if row["approval_topic"]==-1 else row["approval_topic"],row["challenge_mid"],row["expires"])
         try:
             decision=self.owner_verifier.verify(trusted_bot_message_from_transport(msg.raw_envelope),challenge)
@@ -372,6 +450,10 @@ class Gateway:
         row=self.store.db.execute("SELECT * FROM gw_drafts WHERE id=? AND owner=?",(draft_id,p.id)).fetchone()
         if row is None:
             raise GatewayDenied("Draft unavailable")
+        try:
+            self._check_bot(json.loads(row["body"]))
+        except (ValueError,TypeError):
+            raise GatewayDenied("Draft unavailable for this bot") from None
         return row
 
     async def send_draft(self,p,draft_id):
@@ -385,12 +467,19 @@ class Gateway:
                     self.policy.require(p,permission,scope)
                 if body["source"]:
                     src=body["source"]
+                    self._check_bot(src)
                     for permission in ("history","forward"):
                         self.policy.require(p,permission,self._scope(src["chat_id"],src["topic_id"]))
                     self.policy.require(p,"forward",scope)
                 if row["status"]=="sent":
-                    return {"status":"sent","receipt":json.loads(row["receipt"]),"reused":True}
-                if row["status"]!="approved" or row["expires"]<=self.clock():
+                    stored_receipt=json.loads(row["receipt"])
+                    self._check_bot(stored_receipt)
+                    return {"status":"sent","receipt":stored_receipt,"reused":True}
+                standing = None
+                if self.standing_send is not None and row["status"]=="pending":
+                    standing = self.standing_send.authorize(p,bot_reference=self.bot_reference,
+                                                            bot_id=self.bot_id,body=body)
+                if (row["status"]!="approved" and not (row["status"]=="pending" and standing is not None)) or row["expires"]<=self.clock():
                     raise GatewayDenied("Draft is not approved, has expired, or was consumed")
                 if hashlib.sha256(row["body"].encode()).hexdigest()!=row["digest"]:
                     raise GatewayDenied("Draft integrity mismatch")
@@ -404,28 +493,85 @@ class Gateway:
                 recent=db.execute("SELECT COUNT(*) FROM gw_drafts WHERE owner=? AND consumed>?",(p.id,self.clock()-60)).fetchone()[0]
                 if recent>=self.max_sends_per_minute:
                     raise GatewayDenied("Send rate limit")
-                db.execute("UPDATE gw_drafts SET status='sending',consumed=? WHERE id=? AND status='approved'",(self.clock(),draft_id))
+                if standing is not None:
+                    self._reserve_standing(db,p,body,standing,row["digest"])
+                changed=db.execute("UPDATE gw_drafts SET status='sending',consumed=? WHERE id=? AND status IN ('pending','approved')",(self.clock(),draft_id)).rowcount
+                if changed!=1:
+                    raise GatewayDenied("Draft was consumed")
             try:
                 receipt=await self.bot.send_message(chat_id=body["chat_id"],topic_id=body["topic_id"],text=body["text"],
-                    operation_id=draft_id,reply_to_message_id=body["reply_to_message_id"],attachments=tuple(body["attachments"]))
+                    operation_id=self._namespace(draft_id),reply_to_message_id=body["reply_to_message_id"],attachments=tuple(body["attachments"]))
             except BotRejected:
                 self.store.db.execute("UPDATE gw_drafts SET status='failed' WHERE id=?",(draft_id,))
                 return {"status":"failed","retry":"requires new reviewed draft"}
             except BaseException as error:
                 # Cancellation, timeout and unknown transport errors can follow a successful remote send.
                 self.store.db.execute("UPDATE gw_drafts SET status='unknown' WHERE id=?",(draft_id,))
+                if standing is not None:
+                    self._open_standing_circuit()
                 if isinstance(error,(KeyboardInterrupt,SystemExit,asyncio.CancelledError)):
                     raise
                 return {"status":"unknown","retry":"manual reconciliation required; no automatic resend"}
-            data=asdict(receipt)
-            with self.store.transaction() as db:
-                db.execute("UPDATE gw_drafts SET status='sent',receipt=? WHERE id=?",(canonical(data),draft_id))
-                db.execute("INSERT OR IGNORE INTO gw_outbound_links VALUES(?,?,?,?,?,?,?)",(p.id,body["chat_id"],self._topic(scope),receipt.message_id,body["task_id"],body["chain_depth"],body["started"]))
+            try:
+                data=self._tag_bot(asdict(receipt))
+                with self.store.transaction() as db:
+                    db.execute("UPDATE gw_drafts SET status='sent',receipt=? WHERE id=?",(canonical(data),draft_id))
+                    db.execute("INSERT OR IGNORE INTO gw_outbound_links VALUES(?,?,?,?,?,?,?)",(p.id,body["chat_id"],self._topic(scope),receipt.message_id,body["task_id"],body["chain_depth"],body["started"]))
+            except BaseException as error:
+                # The network may already have succeeded. A durable 'sending'
+                # claim also blocks later standing sends if this write fails.
+                try:
+                    self.store.db.execute("UPDATE gw_drafts SET status='unknown' WHERE id=?",(draft_id,))
+                    if standing is not None:
+                        self._open_standing_circuit()
+                except Exception:
+                    pass
+                if isinstance(error,(KeyboardInterrupt,SystemExit,asyncio.CancelledError)):
+                    raise
+                return {"status":"unknown","retry":"manual reconciliation required; no automatic resend"}
             return {"status":"sent","receipt":data,"reused":False}
+
+    def _open_standing_circuit(self):
+        self.store.db.execute("INSERT INTO gw_meta(key,value) VALUES('standing_send_circuit','open') ON CONFLICT(key) DO UPDATE SET value='open'")
+
+    def _reserve_standing(self,db,p,body,authorization,digest):
+        if authorization.payload_digest!=digest:
+            raise GatewayDenied("Standing payload integrity mismatch")
+        if db.execute("SELECT 1 FROM gw_meta WHERE key='standing_send_circuit' AND value='open'").fetchone():
+            raise GatewayDenied("Standing send circuit is open; operator reconciliation required")
+        if db.execute("SELECT 1 FROM gw_standing_attempts a JOIN gw_drafts d ON d.id=a.draft WHERE d.status IN ('sending','unknown') LIMIT 1").fetchone():
+            raise GatewayDenied("Uncertain standing send requires operator reconciliation")
+        # A new draft, missing reply link or bot message cannot reset the
+        # conversation budget. Only a captured direct human message starts a new
+        # conversation. This is a loop boundary, not an approval from that human.
+        conversation="initial"
+        topic=body["topic_id"] if body["topic_id"] is not None else -1
+        rows=db.execute("SELECT mid,body FROM gw_messages WHERE owner=? AND chat=? AND topic=? ORDER BY mid DESC",(p.id,body["chat_id"],topic))
+        for item in rows:
+            captured=json.loads(item["body"])
+            if captured.get("provenance")=="human":
+                conversation=f"human:{item['mid']}"
+                break
+        count=db.execute("SELECT COUNT(*) FROM gw_standing_attempts WHERE owner=? AND conversation=?",(p.id,conversation)).fetchone()[0]
+        if count>=self.max_chain_steps:
+            raise GatewayDenied("Standing conversation ceiling reached; wait for direct human input")
+        recent=db.execute("SELECT COUNT(*) FROM gw_standing_attempts WHERE owner=? AND created>?",(p.id,self.clock()-900)).fetchone()[0]
+        if recent>=8:
+            raise GatewayDenied("Standing send rate limit")
+        # Content/reply dedup also catches a client recreating the same draft.
+        exact={k:body[k] for k in ('principal_id','bot_reference','chat_id','topic_id','text','attachments','reply_to_message_id')}
+        exact['conversation']=conversation
+        operation=hashlib.sha256(canonical(exact).encode()).hexdigest()
+        if db.execute("SELECT 1 FROM gw_standing_attempts WHERE operation=?",(operation,)).fetchone():
+            raise GatewayDenied("Equivalent standing operation was already attempted; inspect its receipt")
+        db.execute("INSERT INTO gw_standing_attempts VALUES(?,?,?,?,?,?,?)",
+                   (body['draft_id'],p.id,authorization.policy_fingerprint,digest,conversation,operation,self.clock()))
 
     def recover_uncertain(self):
         with ProcessLock(self.store.path.with_suffix(".outbound.lock")):
             changed=self.store.db.execute("UPDATE gw_drafts SET status='unknown' WHERE status='sending'").rowcount
+            if self.store.db.execute("SELECT 1 FROM gw_standing_attempts a JOIN gw_drafts d ON d.id=a.draft WHERE d.status='unknown' LIMIT 1").fetchone():
+                self._open_standing_circuit()
         return {"recovered_as_unknown":changed}
 
     def export_events(self,p,hub,limit=100):
@@ -439,7 +585,12 @@ class Gateway:
             if row["expires"]<=self.clock() or not self._allowed(p,"events",scope):
                 self.store.db.execute("UPDATE gw_event_exports SET exported=1 WHERE event_id=? AND owner=?",(row["id"],p.id))
                 continue
-            hub.enqueue(p,"telegram.message.created",asdict(scope),json.loads(row["body"]),f"tg-{row['chat']}-{row['topic']}-{row['mid']}")
+            body=json.loads(row["body"])
+            self._check_bot(body)
+            # MCP event schema stays unchanged; its eventId and task_id carry
+            # the bot namespace, while storage/history retain the explicit tag.
+            body.pop("bot_reference",None)
+            hub.enqueue(p,"telegram.message.created",self._scope_dict(scope),body,self._namespace(f"tg-{row['chat']}-{row['topic']}-{row['mid']}"))
             self.store.db.execute("UPDATE gw_event_exports SET exported=1 WHERE event_id=? AND owner=?",(row["id"],p.id))
             count+=1
         return {"exported":count}

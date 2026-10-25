@@ -303,3 +303,175 @@ async def test_fake_protocol_end_to_end_events_and_owner_send(setup,tmp_path):
     assert "result" in await rpc("events/unsubscribe",{k:v for k,v in sub.items() if k!="delivery"}|{"delivery":{"mode":"webhook","url":sub["delivery"]["url"]}})
     assert len(w.sends)==0
     hub.close()
+
+
+@pytest.fixture
+def multibot(tmp_path):
+    from telegram_gateway.bot_api import FakeBotTransport
+    policy = Policy.from_dict({"principals": {"kira": [{"chat_id": -1001,
+        "permissions": ["history", "events", "draft", "send", "forward"]}]}})
+    principal = FakeAuthenticator({"fixture-multi": "kira"}).authenticate("Bearer fixture-multi")
+    gateways, wires = [], []
+    for index, ref in enumerate(("@Coordinator_Demo_Bot", "planner_demo_ai")):
+        store = StateStore((tmp_path / f"bot-{index}" / "state.sqlite").resolve())
+        wire = FakeBotTransport()
+        adapter = BotApiAdapter(wire, allowed_scopes={(-1001, None)})
+        verifier = OwnerApprovalVerifier([99], [Scope(-1001)], clock=lambda: 1000.0)
+        gateways.append(Gateway(store, policy, [principal], adapter, owner_verifier=verifier,
+                                clock=lambda: 1000.0, bot_reference=ref))
+        wires.append(wire)
+    yield gateways, wires, principal
+    for gateway in gateways:
+        gateway.store.close()
+
+
+async def test_same_chat_and_message_ids_have_separate_tasks_payloads_and_exports(multibot):
+    gateways, wires, p = multibot
+    class Collector:
+        def __init__(self):
+            self.items = {}
+        def enqueue(self, principal, event_name, args, body, event_id):
+            key = (principal.id, event_id)
+            assert key not in self.items, "cross-bot event dedup collision"
+            self.items[key] = body
+    hub = Collector()
+    tasks, exported_ids = [], []
+    for index, (g, wire) in enumerate(zip(gateways, wires)):
+        wire.updates = [raw(1, text=f"private bot {index}")]
+        await g.poll_once()
+        message = g.read_history(p, -1001)["messages"][0]
+        assert message["text"] == f"private bot {index}"
+        assert message["bot_reference"] == g.bot_reference
+        assert message["task_id"].startswith(f"bot:{g.bot_reference}:")
+        tasks.append(message["task_id"])
+        event = g.next_events(p, -1001)["events"][0]
+        assert event["data"]["bot_reference"] == g.bot_reference
+        assert g.export_events(p, hub) == {"exported": 1}
+        assert g.export_events(p, hub) == {"exported": 0}
+    assert len(set(tasks)) == 2 and len(hub.items) == 2
+    for (_, event_id), body in hub.items.items():
+        assert "bot_reference" not in body
+        assert event_id.startswith(body["task_id"].split("tg:")[0] + "tg-")
+        exported_ids.append(event_id)
+    assert len(set(exported_ids)) == 2
+
+
+async def test_equal_draft_ids_cannot_cross_approve_and_send_receipts_are_namespaced(multibot, monkeypatch):
+    import telegram_gateway.service as service
+    from types import SimpleNamespace
+    gateways, wires, p = multibot
+    monkeypatch.setattr(service.uuid, "uuid4", lambda: SimpleNamespace(hex="a" * 32))
+    drafts = [g.create_draft(p, -1001, "same text") for g in gateways]
+    did = drafts[0]["draft"]["draft_id"]
+    assert did == drafts[1]["draft"]["draft_id"]
+    assert drafts[0]["digest"] != drafts[1]["digest"]
+    challenges = [g.bind_owner_challenge(p, did, -1001, 800) for g in gateways]
+    for g, w in zip(gateways, wires):
+        w.updates = [raw(1, mid=801, text=challenges[0]["approval_text"], sender=99, reply=800)]
+        await g.poll_once()
+    assert gateways[0]._draft(p, did)["status"] == "approved"
+    assert gateways[1]._draft(p, did)["status"] == "pending"
+    with pytest.raises(GatewayDenied):
+        await gateways[1].send_draft(p, did)
+    assert wires[1].sent == []
+    wires[1].updates.append(raw(2, mid=802, text=challenges[1]["approval_text"], sender=99, reply=800))
+    await gateways[1].poll_once()
+    operation_ids = []
+    for g, wire in zip(gateways, wires):
+        result = await g.send_draft(p, did)
+        assert result["status"] == "sent" and result["receipt"]["bot_reference"] == g.bot_reference
+        assert result["receipt"]["operation_id"] == f"bot:{g.bot_reference}:{did}"
+        assert len(wire.sent) == 1
+        operation_ids.append(result["receipt"]["operation_id"])
+        assert (await g.send_draft(p, did))["reused"] is True
+        assert len(wire.sent) == 1
+    assert len(set(operation_ids)) == 2
+
+
+@pytest.mark.parametrize("requested", [None, "another_gateway_bot"])
+def test_store_cannot_reopen_under_omitted_or_different_bot(multibot, requested):
+    gateways, _, p = multibot
+    g = gateways[0]
+    with pytest.raises(GatewayDenied):
+        Gateway(g.store, g.policy, [p], g.bot, bot_reference=requested)
+    assert g.store.db.execute("SELECT value FROM gw_meta WHERE key='gateway_bot_reference'").fetchone()[0] == "coordinator_demo_bot"
+
+
+async def test_same_normalized_bot_restart_preserves_cursor_queue_and_namespace(multibot):
+    gateways, wires, p = multibot
+    g, wire = gateways[0], wires[0]
+    wire.updates = [raw(1)]
+    await g.poll_once()
+    secondary = StateStore(g.store.path)
+    try:
+        restarted = Gateway(secondary, g.policy, [p], g.bot, clock=g.clock, bot_reference="@COORDINATOR_DEMO_BOT")
+        assert restarted.bot_reference == "coordinator_demo_bot"
+        assert secondary.db.execute("SELECT value FROM gw_meta WHERE key='cursor'").fetchone()[0] == "2"
+        assert restarted.next_events(p, -1001)["events"][0]["data"]["bot_reference"] == "coordinator_demo_bot"
+    finally:
+        secondary.close()
+
+
+@pytest.mark.parametrize("reference", ["@@coordinator_demo_bot", "kira", "../coordinator_demo_bot", {"bot_reference": "coordinator_demo_bot"}])
+def test_invalid_reference_rejected_before_state_access(reference):
+    class NoStateAccess:
+        def transaction(self):
+            pytest.fail("invalid bot reference accessed state")
+    with pytest.raises(GatewayDenied):
+        Gateway(NoStateAccess(), None, [], None, bot_reference=reference)
+
+
+def test_existing_empty_legacy_instance_cannot_be_relabelled(setup):
+    g, _, _, a, _, _ = setup
+    with pytest.raises(GatewayDenied):
+        Gateway(g.store, g.policy, [a], g.bot, bot_reference="coordinator_demo_bot")
+
+
+@pytest.mark.parametrize("legacy_data", ["draft", "cursor"])
+def test_pre_namespace_legacy_state_with_data_cannot_be_adopted(setup, legacy_data):
+    g, _, _, a, _, _ = setup
+    g.store.db.execute("DELETE FROM gw_meta WHERE key='gateway_bot_reference'")
+    if legacy_data == "draft":
+        g.create_draft(a, -1001, "legacy provenance unknown")
+    else:
+        g.store.db.execute("UPDATE gw_meta SET value='100' WHERE key='cursor'")
+    with pytest.raises(GatewayDenied):
+        Gateway(g.store, g.policy, [a], g.bot, bot_reference="coordinator_demo_bot")
+    assert not g.store.db.execute("SELECT 1 FROM gw_meta WHERE key='gateway_bot_reference'").fetchone()
+
+
+async def test_copied_foreign_draft_cannot_bind_approve_or_send(multibot):
+    import hashlib
+    from telegram_gateway.service import canonical
+    gateways, wires, p = multibot
+    g = gateways[1]
+    d = g.create_draft(p, -1001, "reviewed only for atlas")
+    did = d["draft"]["draft_id"]
+    g.bind_owner_challenge(p, did, -1001, 800)
+    d["draft"]["bot_reference"] = gateways[0].bot_reference
+    payload = canonical(d["draft"])
+    digest = hashlib.sha256(payload.encode()).hexdigest()
+    g.store.db.execute("UPDATE gw_drafts SET body=?,digest=? WHERE id=?", (payload, digest, did))
+    wires[1].updates = [raw(1, mid=801, text=f"approve {did} {digest}", sender=99, reply=800)]
+    await g.poll_once()
+    assert g.store.db.execute("SELECT status FROM gw_drafts WHERE id=?", (did,)).fetchone()[0] == "pending"
+    with pytest.raises(GatewayDenied):
+        g.bind_owner_challenge(p, did, -1001, 900)
+    g.store.db.execute("UPDATE gw_drafts SET status='approved' WHERE id=?", (did,))
+    with pytest.raises(GatewayDenied):
+        await g.send_draft(p, did)
+    assert wires[1].sent == []
+
+
+async def test_forward_snapshot_and_reply_task_keep_source_bot(multibot):
+    gateways, wires, p = multibot
+    for g, wire in zip(gateways, wires):
+        wire.updates = [raw(1, text="source")]
+        await g.poll_once()
+        forwarded = g.create_forward_draft(p, -1001, 1, -1001)["draft"]
+        assert forwarded["bot_reference"] == g.bot_reference
+        assert forwarded["source"]["bot_reference"] == g.bot_reference
+        reply = g.create_draft(p, -1001, "response", reply_to_message_id=1)["draft"]
+        original = g.read_history(p, -1001)["messages"][0]
+        assert reply["task_id"] == original["task_id"]
+        assert reply["task_id"].startswith(f"bot:{g.bot_reference}:")

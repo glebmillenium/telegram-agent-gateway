@@ -30,8 +30,9 @@ def config(tmp_path, mode="fake", **changes):
     if mode == "live":
         (tmp_path / "secrets").mkdir(exist_ok=True)
         data.update(network_enabled=True, secrets_dir=str(tmp_path / "secrets"),
+                    agent_bindings={"kira": "runtime_fixture_bot", "bpm": "runtime_fixture_bot"},
                     auth={"mode": "static", "token_digests": {hashlib.sha256(b"synthetic-test-credential-32-characters").hexdigest(): "kira"}},
-                    bot={"token_ref": {"env": "GATEWAY_TEST_UNUSED_TOKEN"}, "expected_bot_id": 70000,
+                    bot={"reference": "runtime_fixture_bot", "token_ref": {"env": "GATEWAY_TEST_UNUSED_TOKEN"}, "expected_bot_id": 70000,
                          "approved_groups": [{"chat_id": -1001, "type": "supergroup", "title": "FAKE Kira"},
                                              {"chat_id": -1002, "type": "supergroup", "title": "FAKE BPM"}]})
     data.update(changes)
@@ -43,7 +44,7 @@ class FakeLive(FakeBotTransport):
         super().__init__()
         self.override = {}
     async def get_me(self):
-        return {"ok": True, "result": self.override.get("me", {"id": 70000, "is_bot": True})}
+        return {"ok": True, "result": self.override.get("me", {"id": 70000, "is_bot": True, "username": "runtime_fixture_bot"})}
     async def get_webhook_info(self):
         return {"ok": True, "result": self.override.get("webhook", {"url": ""})}
     async def get_chat(self, chat_id):

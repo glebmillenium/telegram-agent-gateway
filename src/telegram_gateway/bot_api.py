@@ -131,21 +131,28 @@ class BotApiAdapter:
     """Wire-level adapter. Service authorization MUST run before outbound calls.
 
     allowed_scopes is a second boundary, using exact (chat_id, topic_id) pairs.
-    None means the unthreaded scope, not every topic. No login/webhook management
-    or arbitrary-method API is exposed. No transport means fail closed.
+    None means the unthreaded scope, not every topic. The separate explicit
+    allowed_all_topic_chats set includes current/future topics and unthreaded
+    messages in those exact groups. Every outbound call still has one concrete
+    destination. No login, webhook management, or arbitrary-method API.
     """
 
     def __init__(self, transport: BotTransport | None = None, *,
                  allowed_scopes: set[tuple[int, int | None]] | frozenset[tuple[int, int | None]] = frozenset(),
-                 max_text_chars: int = 4000, allow_fake_native_forward: bool = False):
+                 max_text_chars: int = 4000, allow_fake_native_forward: bool = False,
+                 allowed_all_topic_chats: set[int] | frozenset[int] = frozenset()):
         _integer(max_text_chars, 1, 4096, "text limit")
         self.allowed_scopes = frozenset(_scope(*scope) for scope in allowed_scopes)
+        if type(allowed_all_topic_chats) not in (set, frozenset):
+            raise BotRejected("Explicit all-topic group set required")
+        self.allowed_all_topic_chats = frozenset(_scope(chat, None)[0] for chat in allowed_all_topic_chats)
         self.transport = transport
         self.max_text_chars = max_text_chars
         self.allow_fake_native_forward = allow_fake_native_forward
 
     def _require_scope(self, chat_id: int, topic_id: int | None) -> None:
-        if _scope(chat_id, topic_id) not in self.allowed_scopes:
+        scope = _scope(chat_id, topic_id)
+        if scope not in self.allowed_scopes and scope[0] not in self.allowed_all_topic_chats:
             raise BotRejected("Group/topic is not allowlisted")
 
     async def poll(self, offset: int = 0, *, limit: int = 100, timeout: int = 25) -> PollBatch:
@@ -161,6 +168,11 @@ class BotApiAdapter:
             })
         except asyncio.CancelledError:
             raise
+        except BotRejected as error:
+            retry_after = error.retry_after
+            if type(retry_after) is not int or not 1 <= retry_after <= 86400:
+                retry_after = None
+            raise BotRejected("Bot polling rejected; cursor unchanged", retry_after=retry_after) from None
         except Exception:
             raise BotUnavailable("Bot polling unavailable; cursor unchanged") from None
         result = self._result(response, sending=False)
@@ -192,7 +204,7 @@ class BotApiAdapter:
             if chat.get("type") not in {"group", "supergroup"}:
                 continue
             scope = _scope(chat_id, topic_id)
-            if scope not in self.allowed_scopes:
+            if scope not in self.allowed_scopes and scope[0] not in self.allowed_all_topic_chats:
                 continue  # Do not serialize, retain, or return forbidden text.
             if "is_topic_message" in message and (
                     type(message["is_topic_message"]) is not bool

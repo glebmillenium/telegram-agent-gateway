@@ -95,6 +95,92 @@ def test_policy_snapshot_immutable(auth):
         p.require(auth.authenticate("Bearer fixture-kira"), "forward", Scope(-1001))
 
 
+def test_whole_group_grant_covers_actual_topics_but_not_other_principal_chat_or_action(auth):
+    policy = Policy.from_dict({"principals": {
+        "kira": [{"chat_id": -1001, "all_topics": True, "permissions": ["history", "events"]}],
+        "bpm": [{"chat_id": -1001, "topic_id": 7, "permissions": ["history"]}],
+    }})
+    kira, bpm = auth.authenticate("Bearer fixture-kira"), auth.authenticate("Bearer fixture-bpm")
+    for topic in (None, 1, 7, 12345, 2**31 - 1):
+        for permission in ("history", "events"):
+            policy.require(kira, permission, Scope(-1001, topic))
+        with pytest.raises(GatewayDenied):
+            policy.require(kira, "send", Scope(-1001, topic))
+    policy.require(kira, "history", Scope(-1001, all_topics=True))
+    with pytest.raises(GatewayDenied):
+        policy.require(kira, "history", Scope(-1002, 7))
+    with pytest.raises(GatewayDenied):
+        policy.require(bpm, "history", Scope(-1001, 12345))
+    with pytest.raises(GatewayDenied):
+        policy.require(bpm, "history", Scope(-1001, all_topics=True))
+    assert policy.allowed_scopes(kira, "history") == (Scope(-1001, all_topics=True),)
+    assert policy.allowed_scopes(kira, "send") == ()
+
+
+def test_finite_topic_grants_never_become_an_aggregate_or_unthreaded_grant(auth):
+    policy = Policy.from_dict({"principals": {"kira": [
+        {"chat_id": -1001, "topic_id": topic, "permissions": ["history"]} for topic in (7, 8, 9)
+    ]}})
+    principal = auth.authenticate("Bearer fixture-kira")
+    for topic in (7, 8, 9):
+        policy.require(principal, "history", Scope(-1001, topic))
+    for scope in (Scope(-1001), Scope(-1001, all_topics=True), Scope(-1001, 10)):
+        with pytest.raises(GatewayDenied):
+            policy.require(principal, "history", scope)
+
+
+def test_unthreaded_and_whole_group_grants_are_distinct_with_separate_permissions(auth):
+    policy = Policy.from_dict({"principals": {"kira": [
+        {"chat_id": -1001, "topic_id": None, "permissions": ["send"]},
+        {"chat_id": -1001, "all_topics": True, "permissions": ["history"]},
+    ]}})
+    principal = auth.authenticate("Bearer fixture-kira")
+    policy.require(principal, "send", Scope(-1001))
+    policy.require(principal, "history", Scope(-1001, 42))
+    for scope in (Scope(-1001, 42), Scope(-1001, all_topics=True)):
+        with pytest.raises(GatewayDenied):
+            policy.require(principal, "send", scope)
+    assert Scope(-1001) != Scope(-1001, all_topics=True)
+    assert len({Scope(-1001), Scope(-1001, all_topics=True)}) == 2
+
+
+@pytest.mark.parametrize("flag", [None, 0, 1, "true", [], {}])
+def test_all_topics_flag_is_strict_boolean_in_scope_and_policy(flag):
+    with pytest.raises(GatewayDenied):
+        Scope(-1001, all_topics=flag)
+    with pytest.raises(GatewayDenied):
+        Policy.from_dict({"principals": {"kira": [{"chat_id": -1001, "all_topics": flag, "permissions": ["history"]}]}})
+
+
+@pytest.mark.parametrize("chat,topic", [(1001, None), (-1001, 7), (-1001, False), (True, None)])
+def test_whole_group_scope_requires_negative_chat_and_no_fixed_topic(chat, topic):
+    with pytest.raises(GatewayDenied):
+        Scope(chat, topic, all_topics=True)
+
+
+def test_missing_and_false_all_topics_are_same_legacy_grant(auth):
+    policy = Policy.from_dict({"principals": {"kira": [
+        {"chat_id": -1001, "all_topics": False, "permissions": ["history"]},
+    ]}})
+    principal = auth.authenticate("Bearer fixture-kira")
+    policy.require(principal, "history", Scope(-1001))
+    for scope in (Scope(-1001, 7), Scope(-1001, all_topics=True)):
+        with pytest.raises(GatewayDenied):
+            policy.require(principal, "history", scope)
+    with pytest.raises(GatewayDenied):
+        Policy.from_dict({"principals": {"kira": [
+            {"chat_id": -1001, "permissions": ["history"]},
+            {"chat_id": -1001, "all_topics": False, "permissions": ["history"]},
+        ]}})
+
+
+def test_approval_verifier_requires_exact_scope_even_when_called_directly():
+    with pytest.raises(AuthenticationDenied):
+        OwnerApprovalVerifier([9001], [Scope(-1001, all_topics=True)])
+    with pytest.raises(AuthenticationDenied):
+        OwnerApprovalVerifier([9001], [Scope(-1001, 7), Scope(-1001, all_topics=True)])
+
+
 @pytest.fixture
 def challenge():
     return ApprovalChallenge("kira", "draft_1", "a" * 64, -1001, 7, 40, 200)

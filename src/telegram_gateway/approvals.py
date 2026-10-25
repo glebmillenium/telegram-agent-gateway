@@ -139,7 +139,7 @@ async def request_owner_approval(gateway, principal, draft_id, review_scope: Sco
     with ProcessLock(gateway.store.path.with_suffix(".outbound.lock")):
         row, body, preview = _inspect(gateway, principal, draft_id, review_scope)
         topic = gateway._topic(review_scope)
-        operation_id = f"approval:{draft_id}"
+        operation_id = gateway._namespace(f"approval:{draft_id}")
         with gateway.store.transaction() as db:
             db.execute(_SCHEMA)
             previous = db.execute("SELECT * FROM gw_approval_prompts WHERE draft=?", (draft_id,)).fetchone()

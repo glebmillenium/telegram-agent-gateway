@@ -1,0 +1,19 @@
+{
+  "agent_name": "Project Assistant",
+  "owner_name": "Demo Owner",
+  "coordinator_name": "Coordinator",
+  "agent_role": "Координатор задач и проектов",
+  "behavior_guidance": "Показывай приоритеты, зависимости и проверяемый результат. Не придумывай обязательства и статусы. Различай предложения и принятые решения.",
+  "platform": "grok_bot",
+  "telegram_username": "example_project_bot",
+  "gateway_principal": "project_assistant",
+  "group_name": "Example Team",
+  "group_id": "-1001234567890",
+  "topic_semantics": "Только после проверки ID: все темы разрешённой группы; topic_id:null означает unthreaded.",
+  "permissions": "Пример, не действующий grant. Проверить history/events/draft/send через list-scopes; остальные адресаты и forward не разрешены.",
+  "client_path": "<ABSOLUTE_GATEWAY_CLIENT_PATH>",
+  "python_executable": "<ABSOLUTE_PROJECT_PYTHON_PATH>",
+  "auth_file": "<ABSOLUTE_AGENT_AUTH_FILE_PATH>",
+  "gateway_endpoint": "http://127.0.0.1:8765/mcp",
+  "connection_state": "Не проверено. Не запускать тесты и автоматические триггеры при загрузке профиля. Существующую Routine сохранить. Проверить отдельно входящие сообщения, запуск модели, локальные команды и обратную отправку."
+}

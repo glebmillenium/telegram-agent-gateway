@@ -1,4 +1,4 @@
-"""Server-enforced exact principal/chat/topic authorization, default deny."""
+"""Principal/chat/topic authorization with explicit whole-group grants only."""
 from __future__ import annotations
 
 from collections.abc import Mapping
@@ -23,11 +23,14 @@ class GatewayDenied(ValueError):
 class Scope:
     chat_id: int
     topic_id: int | None = None
+    all_topics: bool = False
 
     def __post_init__(self):
         if type(self.chat_id) is not int or not -(2**52 - 1) <= self.chat_id <= 2**52 - 1 or self.chat_id == 0:
             raise GatewayDenied("Invalid scope")
         if self.topic_id is not None and (type(self.topic_id) is not int or not 1 <= self.topic_id <= 2**31 - 1):
+            raise GatewayDenied("Invalid scope")
+        if type(self.all_topics) is not bool or self.all_topics and (self.chat_id >= 0 or self.topic_id is not None):
             raise GatewayDenied("Invalid scope")
 
 
@@ -49,9 +52,9 @@ class Policy:
                 raise GatewayDenied("Invalid policy configuration")
             scopes = {}
             for grant in grants:
-                if type(grant) is not dict or not {"chat_id", "permissions"} <= set(grant) or set(grant) - {"chat_id", "topic_id", "permissions"}:
+                if type(grant) is not dict or not {"chat_id", "permissions"} <= set(grant) or set(grant) - {"chat_id", "topic_id", "all_topics", "permissions"}:
                     raise GatewayDenied("Invalid policy configuration")
-                scope = Scope(grant["chat_id"], grant.get("topic_id"))
+                scope = Scope(grant["chat_id"], grant.get("topic_id"), grant.get("all_topics", False))
                 permissions = grant["permissions"]
                 if type(permissions) is not list or any(type(p) is not str or p not in PERMISSIONS for p in permissions):
                     raise GatewayDenied("Invalid policy configuration")
@@ -70,15 +73,24 @@ class Policy:
         principal_id = self._principal(principal)
         if type(scope) is not Scope or type(permission) is not str or permission not in PERMISSIONS:
             raise GatewayDenied("Access denied")
-        if permission not in self._grants[principal_id].get(scope, frozenset()):
-            raise GatewayDenied("Access denied")
+        grants = self._grants[principal_id]
+        if permission in grants.get(scope, frozenset()):
+            return
+        # A concrete message or destination retains its actual topic. Only an
+        # explicit grant for this whole group covers arbitrary/new topics;
+        # finite topic grants never authorize a whole-group request.
+        if not scope.all_topics and scope.chat_id < 0:
+            whole_group = Scope(scope.chat_id, all_topics=True)
+            if permission in grants.get(whole_group, frozenset()):
+                return
+        raise GatewayDenied("Access denied")
 
     def allowed_scopes(self, principal: VerifiedPrincipal, permission: str) -> tuple[Scope, ...]:
         principal_id = self._principal(principal)
         if type(permission) is not str or permission not in PERMISSIONS:
             raise GatewayDenied("Access denied")
         scopes = (scope for scope, permissions in self._grants[principal_id].items() if permission in permissions)
-        return tuple(sorted(scopes, key=lambda s: (s.chat_id, -1 if s.topic_id is None else s.topic_id)))
+        return tuple(sorted(scopes, key=lambda s: (s.chat_id, -1 if s.topic_id is None else s.topic_id, s.all_topics)))
 
     def tools_for(self, principal: VerifiedPrincipal) -> list[str]:
         principal_id = self._principal(principal)

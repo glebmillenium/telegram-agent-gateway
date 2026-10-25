@@ -36,3 +36,22 @@ PUBLISHING_LOCAL.md
 tdata/
 build/
 dist/
+/secrets.local.json
+*.dpapi
+!/secrets.example.json
+!/src/telegram_gateway/local_secrets.py
+!/src/telegram_gateway/secret_input.py
+!/tests/test_gateway_local_secrets.py
+!/tests/test_gateway_secret_input.py
+/gateway.config.json
+
+/grok-access.secrets.local.json
+/atlas-setup.secrets.local.json
+/ATLAS_LOCAL_PROMPT.local.md
+*.local.md
+*.local.md.*
+/RESUME_GATEWAY.md
+
+# Personal delivered prompts, generated profiles and recovery parameters
+/profiles.local/
+/*-access.secrets.local.json

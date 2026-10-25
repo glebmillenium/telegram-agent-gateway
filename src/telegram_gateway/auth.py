@@ -167,7 +167,7 @@ class OwnerApprovalVerifier:
         if any(type(owner) is not int or not 1 <= owner <= 2**52 - 1 for owner in owner_ids):
             raise AuthenticationDenied("Invalid owner allowlist")
         scopes = tuple(approval_scopes)
-        if not scopes or any(type(scope) is not Scope for scope in scopes):
+        if not scopes or any(type(scope) is not Scope or scope.all_topics for scope in scopes):
             raise AuthenticationDenied("Approval scope allowlist is required")
         self._owner_ids = frozenset(owner_ids)
         self._approval_scopes = frozenset(scopes)
