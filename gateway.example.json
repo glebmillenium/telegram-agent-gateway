@@ -1,3 +1,20 @@
 {
-  "principals": {}
+  "port": 8876,
+  "stateDirectory": "state/dotnet-sidecar",
+  "bots": [{
+    "id": "kira",
+    "tokenEnv": "TGNET_KIRA_TEST_BOT_TOKEN",
+    "polling": false,
+    "options": {
+      "username": "example_kira_test_bot",
+      "scopes": [{"chat_id": -1000000000001, "topic_id": 7}],
+      "allowed_sender_ids": [424242]
+    },
+    "routes": [{
+      "id": "kira_slack",
+      "type": "slack",
+      "options": {"channel":"GTEST01","app_id":"ATEST01","bot_id":"BTEST01","token_env":"TGNET_KIRA_TEST_SLACK_TOKEN"}
+    }],
+    "replySources": [{"id":"slack_service","tokenEnv":"TGNET_KIRA_TEST_REPLY_TOKEN"}]
+  }]
 }

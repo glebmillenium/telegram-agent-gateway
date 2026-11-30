@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>true</IsTestProject>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../src/Gateway/Gateway.csproj" />
+    <ProjectReference Include="../CodexFixture/CodexFixture.csproj" ReferenceOutputAssembly="false" />
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.0.1" />
+    <PackageReference Include="xunit" Version="2.9.3" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="3.1.5" PrivateAssets="all" />
+    <Using Include="Xunit" />
+  </ItemGroup>
+  <Target Name="StageCodexProcessFixture" AfterTargets="Build" Condition="'$(OS)' == 'Windows_NT'">
+    <MSBuild Projects="../CodexFixture/CodexFixture.csproj" Targets="GetFixtureFiles"
+             Properties="Configuration=$(Configuration);TargetFramework=$(TargetFramework)">
+      <Output TaskParameter="TargetOutputs" ItemName="CodexFixtureFiles" />
+    </MSBuild>
+    <Copy SourceFiles="@(CodexFixtureFiles)" DestinationFolder="$(TargetDir)process-fixture" SkipUnchangedFiles="true" />
+  </Target>
+</Project>

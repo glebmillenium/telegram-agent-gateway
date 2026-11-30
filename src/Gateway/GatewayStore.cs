@@ -1,0 +1,377 @@
+using Microsoft.Data.Sqlite;
+using System.Text.Json.Nodes;
+
+namespace TelegramGateway;
+
+public sealed record StoredEvent(string Bot, string Fingerprint, JsonObject Envelope);
+public sealed record DeliveryJob(string EventId, int Attempt, StoredEvent Event);
+public sealed record ReplyJob(string EventId, string Source, string Key, string Text, int Attempt, StoredEvent Event);
+public sealed record SavedCallback(string EventId, string Route, string Text, int Attempts, StoredEvent Event);
+public sealed class ApiError(string code, int status = 400) : Exception(code)
+{
+    public int Status { get; } = status;
+}
+
+public sealed class GatewayStore : IDisposable
+{
+    private readonly object gate = new();
+    private readonly FileStream owner;
+    private readonly SqliteConnection db;
+    private SqliteTransaction? transaction;
+    private const string Marker = "telegram-agent-gateway-dotnet/v1";
+
+    public GatewayStore(GatewayConfig config)
+    {
+        var directory = Directory.CreateDirectory(config.StateDirectory);
+        var markerPath = Path.Combine(directory.FullName, ".gateway-format");
+        var lockPath = Path.Combine(directory.FullName, ".gateway-lock");
+        if (!File.Exists(markerPath) && directory.EnumerateFileSystemInfos().Any())
+            throw new InvalidDataException("Use a new empty state directory for this gateway");
+        owner = new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+        try
+        {
+            if (!File.Exists(markerPath))
+                File.WriteAllText(markerPath, Marker);
+            if (File.ReadAllText(markerPath) != Marker)
+                throw new InvalidDataException("Unrecognized state directory");
+            db = new SqliteConnection(new SqliteConnectionStringBuilder
+            {
+                DataSource = Path.Combine(directory.FullName, "gateway-dotnet.sqlite"),
+                Pooling = false
+            }.ToString());
+            try
+            {
+                db.Open();
+                Execute("""
+                    PRAGMA journal_mode=WAL;
+                    PRAGMA synchronous=FULL;
+                    PRAGMA foreign_keys=ON;
+                    CREATE TABLE IF NOT EXISTS events(
+                        id TEXT PRIMARY KEY, bot TEXT NOT NULL, policy TEXT NOT NULL, body TEXT NOT NULL,
+                        chat INTEGER NOT NULL, topic INTEGER, mid INTEGER NOT NULL);
+                    CREATE INDEX IF NOT EXISTS history ON events(bot,chat,topic,mid);
+                    CREATE TABLE IF NOT EXISTS offsets(bot TEXT PRIMARY KEY, next INTEGER NOT NULL);
+                    CREATE TABLE IF NOT EXISTS deliveries(
+                        event TEXT NOT NULL REFERENCES events(id), bot TEXT NOT NULL, route TEXT NOT NULL,
+                        state TEXT NOT NULL DEFAULT 'queued', attempts INTEGER NOT NULL DEFAULT 0,
+                        due INTEGER NOT NULL DEFAULT 0, receipt TEXT, error TEXT, PRIMARY KEY(event,route));
+                    CREATE INDEX IF NOT EXISTS due_routes ON deliveries(bot,route,state,due);
+                    CREATE TABLE IF NOT EXISTS replies(
+                        event TEXT NOT NULL REFERENCES events(id), source TEXT NOT NULL, key TEXT NOT NULL, text TEXT NOT NULL,
+                        state TEXT NOT NULL DEFAULT 'queued', attempts INTEGER NOT NULL DEFAULT 0, due INTEGER NOT NULL DEFAULT 0,
+                        receipt TEXT, error TEXT, sent_mid INTEGER, PRIMARY KEY(event,source,key));
+                    CREATE INDEX IF NOT EXISTS pending_replies ON replies(state,due);
+                    CREATE INDEX IF NOT EXISTS returned_messages ON replies(sent_mid,event);
+                    CREATE TABLE IF NOT EXISTS trace(event TEXT NOT NULL REFERENCES events(id),actor TEXT,phase TEXT NOT NULL,
+                        at INTEGER NOT NULL DEFAULT(unixepoch()),code TEXT);
+                    CREATE INDEX IF NOT EXISTS event_trace ON trace(event);
+                    CREATE TABLE IF NOT EXISTS callbacks(
+                        event TEXT NOT NULL REFERENCES events(id), route TEXT NOT NULL, text TEXT NOT NULL,
+                        attempts INTEGER NOT NULL DEFAULT 0, due INTEGER NOT NULL DEFAULT 0, state TEXT NOT NULL DEFAULT 'queued',
+                        PRIMARY KEY(event,route));
+                    """);
+                // An interrupted remote write may already have succeeded. Never replay it automatically.
+                Write(() =>
+                {
+                    Execute("CREATE TEMP TABLE active_policy(bot TEXT PRIMARY KEY,policy TEXT NOT NULL)");
+                    foreach (var bot in config.Bots)
+                    {
+                        Execute("INSERT INTO offsets(bot,next) VALUES($p0,$p1) ON CONFLICT(bot) DO NOTHING", bot.Id, bot.InitialOffset);
+                        Execute("INSERT INTO active_policy VALUES($p0,$p1)", bot.Id, bot.Fingerprint());
+                    }
+                    Execute("INSERT INTO trace(event,actor,phase,code) SELECT event,route,'delivery_unknown','interrupted' FROM deliveries WHERE state='delivering'");
+                    Execute("UPDATE deliveries SET state='unknown', error='interrupted' WHERE state='delivering'");
+                    Execute("INSERT INTO trace(event,actor,phase,code) SELECT event,source,'telegram_unknown','interrupted' FROM replies WHERE state='sending'");
+                    Execute("UPDATE replies SET state='unknown', error='interrupted' WHERE state='sending'");
+                    const string stale = " WHERE state='queued' AND event IN (SELECT e.id FROM events e LEFT JOIN active_policy a ON a.bot=e.bot AND a.policy=e.policy WHERE a.bot IS NULL)";
+                    Execute("INSERT INTO trace(event,actor,phase,code) SELECT event,route,'delivery_revoked','policy_changed' FROM deliveries" + stale);
+                    Execute("UPDATE deliveries SET state='revoked',error='policy_changed'" + stale);
+                    Execute("UPDATE replies SET state='revoked',error='policy_changed'" + stale);
+                    Execute("UPDATE callbacks SET state='revoked'" + stale);
+                    return true;
+                });
+            }
+            catch { db.Dispose(); throw; }
+        }
+        catch { owner.Dispose(); throw; }
+    }
+
+    private T Write<T>(Func<T> action)
+    {
+        lock (gate)
+        {
+            using var tx = db.BeginTransaction();
+            transaction = tx;
+            try
+            {
+                var result = action();
+                tx.Commit();
+                return result;
+            }
+            finally { transaction = null; }
+        }
+    }
+
+    private SqliteCommand Command(string sql, params object?[] values)
+    {
+        var cmd = db.CreateCommand();
+        cmd.Transaction = transaction;
+        cmd.CommandText = sql;
+        for (var i = 0; i < values.Length; i++)
+            cmd.Parameters.AddWithValue($"$p{i}", values[i] ?? DBNull.Value);
+        return cmd;
+    }
+
+    private int Execute(string sql, params object?[] values)
+    {
+        using var cmd = Command(sql, values);
+        return cmd.ExecuteNonQuery();
+    }
+
+    private object? Scalar(string sql, params object?[] values)
+    {
+        using var cmd = Command(sql, values);
+        return cmd.ExecuteScalar();
+    }
+
+    private JsonArray Rows(string sql, params object?[] values)
+    {
+        using var cmd = Command(sql, values);
+        using var reader = cmd.ExecuteReader();
+        var rows = new JsonArray();
+        while (reader.Read())
+        {
+            var row = new JsonObject();
+            for (var i = 0; i < reader.FieldCount; i++)
+            {
+                string name = reader.GetName(i);
+                row[name] = reader.IsDBNull(i) ? null : name == "receipt" ? JsonNode.Parse(reader.GetString(i))
+                    : reader.GetFieldType(i) == typeof(long) ? JsonValue.Create(reader.GetInt64(i)) : JsonValue.Create(reader.GetString(i));
+            }
+            rows.Add(row);
+        }
+        return rows;
+    }
+
+    private void Trace(string id, string? actor, string phase, string? code = null) =>
+        Execute("INSERT INTO trace(event,actor,phase,code) VALUES($p0,$p1,$p2,$p3)", id, actor, phase, code);
+
+    public long GetOffset(string botId)
+    {
+        lock (gate) return (long?)Scalar("SELECT next FROM offsets WHERE bot=$p0", botId) ?? 0;
+    }
+
+    public void AcceptBatch(BotConfig bot, IReadOnlyList<JsonObject> events, long nextOffset)
+    {
+        Write(() =>
+        {
+            foreach (var envelope in events)
+            {
+                var id = (string)envelope["eventId"]!;
+                var data = envelope["data"]!;
+                var added = Execute("INSERT INTO events(id,bot,policy,body,chat,topic,mid) VALUES($p0,$p1,$p2,$p3,$p4,$p5,$p6) ON CONFLICT(id) DO NOTHING",
+                    id, bot.Id, bot.Fingerprint(), envelope.ToJsonString(), (long)data["chat_id"]!, (long?)data["topic_id"], (long)data["message_id"]!);
+                if (added == 0) continue;
+                Trace(id, null, "gateway_accepted");
+                foreach (var route in bot.Routes)
+                    Execute("INSERT INTO deliveries(event,bot,route) VALUES($p0,$p1,$p2)", id, bot.Id, route.Id);
+            }
+            Execute("INSERT INTO offsets VALUES($p0,$p1) ON CONFLICT(bot) DO UPDATE SET next=MAX(next,excluded.next)", bot.Id, nextOffset);
+            return true;
+        });
+    }
+
+    public bool IsOwnReply(string botId, long chat, long? topic, long messageId)
+    {
+        lock (gate) return Scalar("""
+            SELECT 1 FROM replies r JOIN events e ON e.id=r.event
+            WHERE e.bot=$p0 AND e.chat=$p1 AND e.topic IS $p2 AND r.sent_mid=$p3 AND r.state='sent' LIMIT 1
+            """, botId, chat, topic, messageId) != null;
+    }
+
+    public StoredEvent? Event(string id)
+    {
+        lock (gate)
+        {
+            using var cmd = Command("SELECT bot,policy,body FROM events WHERE id=$p0", id);
+            using var row = cmd.ExecuteReader();
+            return row.Read() ? new(row.GetString(0), row.GetString(1), JsonNode.Parse(row.GetString(2))!.AsObject()) : null;
+        }
+    }
+
+    public IReadOnlyList<JsonObject> History(StoredEvent ev)
+    {
+        var data = ev.Envelope["data"]!;
+        lock (gate)
+        {
+            using var cmd = Command("""
+                SELECT body FROM events WHERE bot=$p0 AND policy=$p1 AND chat=$p2 AND topic IS $p3 AND mid<$p4
+                ORDER BY mid DESC LIMIT 12
+                """, ev.Bot, ev.Fingerprint, (long)data["chat_id"]!, (long?)data["topic_id"], (long)data["message_id"]!);
+            using var reader = cmd.ExecuteReader();
+            var items = new List<JsonObject>();
+            while (reader.Read()) items.Add(JsonNode.Parse(reader.GetString(0))!["data"]!.AsObject());
+            items.Reverse();
+            return items;
+        }
+    }
+
+    public DeliveryJob? ClaimDelivery(string bot, string route) => Write<DeliveryJob?>(() =>
+    {
+        var id = (string?)Scalar("""
+            SELECT event FROM deliveries WHERE bot=$p0 AND route=$p1 AND state='queued' AND due<=unixepoch('subsec')
+            ORDER BY rowid LIMIT 1
+            """, bot, route);
+        if (id == null) return null;
+        var attempt = (long)Scalar("""
+            UPDATE deliveries SET state='delivering',attempts=attempts+1 WHERE event=$p0 AND route=$p1 RETURNING attempts
+            """, id, route)!;
+        Trace(id, route, "delivery_started");
+        return new(id, (int)attempt, Event(id)!);
+    });
+
+    public void FinishDelivery(string id, string route, string state, JsonObject? receipt, string? error, int delay = 0, string? callback = null) =>
+        Write(() =>
+        {
+            Execute("UPDATE deliveries SET state=$p2,receipt=$p3,error=$p4,due=unixepoch('subsec')+$p5 WHERE event=$p0 AND route=$p1 AND state='delivering'",
+                id, route, state, receipt?.ToJsonString(), error, delay);
+            Trace(id, route, state == "delivered" ? "destination_accepted" : "delivery_" + state, error);
+            if (callback != null)
+                Execute("INSERT INTO callbacks(event,route,text) VALUES($p0,$p1,$p2)", id, route, callback);
+            return true;
+        });
+
+    // One worker per configured destination. Reposting the same saved callback uses the same reply key.
+    public SavedCallback? NextCallback(string bot, string route)
+    {
+        lock (gate)
+        {
+            using var cmd = Command("""
+                SELECT c.event,c.text,c.attempts FROM callbacks c JOIN events e ON e.id=c.event
+                WHERE e.bot=$p0 AND c.route=$p1 AND c.state='queued' AND c.due<=unixepoch('subsec') ORDER BY c.rowid LIMIT 1
+                """, bot, route);
+            using var reader = cmd.ExecuteReader();
+            if (!reader.Read()) return null;
+            var id = reader.GetString(0);
+            var text = reader.GetString(1);
+            var attempts = reader.GetInt32(2);
+            reader.Close();
+            return new(id, route, text, attempts, Event(id)!);
+        }
+    }
+
+    public void FinishCallback(SavedCallback job, string state, int delay = 0) => Write(() =>
+    {
+        Execute("UPDATE callbacks SET state=$p2,attempts=attempts+1,due=unixepoch('subsec')+$p3 WHERE event=$p0 AND route=$p1",
+            job.EventId, job.Route, state, delay);
+        Trace(job.EventId, job.Route, "callback_" + state);
+        return true;
+    });
+
+    public bool ReserveReply(string id, string source, string key, string text) => Write(() =>
+    {
+        var saved = (string?)Scalar("SELECT text FROM replies WHERE event=$p0 AND source=$p1 AND key=$p2", id, source, key);
+        if (saved != null)
+        {
+            if (saved != text) throw new ApiError("reply_id_conflict", 409);
+            return false;
+        }
+        Execute("INSERT INTO replies(event,source,key,text) VALUES($p0,$p1,$p2,$p3)", id, source, key, text);
+        Trace(id, source, "reply_accepted");
+        return true;
+    });
+
+    public ReplyJob? ClaimReply(string? id = null, string? source = null, string? key = null) => Write<ReplyJob?>(() =>
+    {
+        using var cmd = Command("""
+            SELECT event,source,key,text,attempts FROM replies WHERE state='queued' AND due<=unixepoch('subsec')
+                AND ($p0 IS NULL OR (event=$p0 AND source=$p1 AND key=$p2)) ORDER BY rowid LIMIT 1
+            """, id, source, key);
+        using var reader = cmd.ExecuteReader();
+        if (!reader.Read()) return null;
+        id = reader.GetString(0);
+        source = reader.GetString(1);
+        key = reader.GetString(2);
+        var text = reader.GetString(3);
+        var attempt = reader.GetInt32(4) + 1;
+        reader.Close();
+        Execute("UPDATE replies SET state='sending',attempts=attempts+1 WHERE event=$p0 AND source=$p1 AND key=$p2", id, source, key);
+        Trace(id, source, "telegram_started");
+        return new(id, source, key, text, attempt, Event(id)!);
+    });
+
+    public void FinishReply(ReplyJob job, string state, JsonObject? receipt, string? error, int delay = 0) =>
+        Write(() =>
+        {
+            Execute("""
+                UPDATE replies SET state=$p3, receipt=$p4, error=$p5, sent_mid=$p6,due=unixepoch('subsec')+$p7
+                WHERE event=$p0 AND source=$p1 AND key=$p2 AND state='sending'
+                """, job.EventId, job.Source, job.Key, state, receipt?.ToJsonString(), error, (long?)receipt?["message_id"], delay);
+            Trace(job.EventId, job.Source, state == "sent" ? "telegram_confirmed" : "telegram_" + state, error);
+            return true;
+        });
+
+    public JsonObject ReplyResult(string id, string source, string key, bool reused)
+    {
+        lock (gate)
+        {
+            var result = Rows("SELECT state AS status,receipt,error,attempts FROM replies WHERE event=$p0 AND source=$p1 AND key=$p2", id, source, key)[0]!.AsObject();
+            result["eventId"] = id;
+            result["reply_source_id"] = source;
+            result["reply_id"] = key;
+            result["reused"] = reused;
+            return result;
+        }
+    }
+
+    public JsonObject Status(string id, BotConfig? bot = null)
+    {
+        lock (gate)
+        {
+            var routes = Rows("SELECT route AS destination_id,state,attempts,receipt,error FROM deliveries WHERE event=$p0 ORDER BY rowid", id);
+            var replies = Rows("SELECT source AS reply_source_id,key AS reply_id,state,attempts,receipt,error FROM replies WHERE event=$p0 ORDER BY rowid", id);
+            var trace = Rows("SELECT actor,phase,phase AS state,at,code FROM trace WHERE event=$p0 ORDER BY rowid", id);
+            var sent = replies.LastOrDefault(r => (string?)r?["state"] == "sent");
+            var slack = routes.FirstOrDefault(r => r?["receipt"]?["channel"] != null)?["receipt"];
+            var slackRoute = routes.FirstOrDefault(row =>
+                bot?.Routes.Any(route => route.Type == "slack" && route.Id == (string?)row?["destination_id"]) == true);
+            string state = ((string?)slackRoute?["state"]) switch
+            {
+                "unknown" => "slack_unknown",
+                "rejected" => "slack_rejected",
+                "queued" => "queued",
+                "delivering" => "posting",
+                _ => slack != null ? "awaiting_dot_reply" : "accepted"
+            };
+            // Each reply has its own terminal state. The legacy summary describes the most recent one.
+            state = ((string?)replies.LastOrDefault()?["state"]) switch
+            {
+                "sent" => "telegram_confirmed",
+                "unknown" or "failed" or "revoked" => "reply_attention",
+                "queued" or "sending" => "dot_reply_accepted",
+                _ => state
+            };
+            return new JsonObject
+            {
+                ["eventId"]=id, ["event_id"]=id, ["deliveries"]=routes, ["replies"]=replies, ["trace"]=trace,
+                ["callbacks"]=Rows("SELECT route AS destination_id,state,attempts FROM callbacks WHERE event=$p0", id),
+                ["state"]=state,
+                ["channel"]=slack?["channel"]?.DeepClone(), ["slack_ts"]=slack?["ts"]?.DeepClone(),
+                ["telegram_receipt"]=sent?["receipt"]?.DeepClone()
+            };
+        }
+    }
+
+    public JsonObject Summary()
+    {
+        lock (gate) return new JsonObject
+        {
+            ["status"]="ok", ["events"]=(long)Scalar("SELECT COUNT(*) FROM events")!,
+            ["offsets"]=Rows("SELECT bot,next AS next_offset FROM offsets ORDER BY bot"),
+            ["deliveries"]=Rows("SELECT state,COUNT(*) AS count FROM deliveries GROUP BY state"),
+            ["replies"]=Rows("SELECT state,COUNT(*) AS count FROM replies GROUP BY state")
+        };
+    }
+
+    public void Dispose() { lock (gate) { db.Dispose(); owner.Dispose(); } }
+}

@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>codex</AssemblyName>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+  <Target Name="GetFixtureFiles" Returns="@(FixtureFiles)">
+    <ItemGroup>
+      <FixtureFiles Include="$(TargetDir)codex.exe;$(TargetDir)codex.dll;$(TargetDir)codex.deps.json;$(TargetDir)codex.runtimeconfig.json" />
+    </ItemGroup>
+  </Target>
+</Project>

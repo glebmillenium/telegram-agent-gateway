@@ -1,0 +1,171 @@
+using System.Net;
+using System.Net.Http.Json;
+using System.Text.Json.Nodes;
+using TelegramGateway;
+
+namespace Gateway.Tests;
+
+public sealed class TelegramTests
+{
+    private static BotConfig Bot(string tokenEnv = "TGNET_UNUSED") => new()
+    {
+        Id = "test", TokenEnv = tokenEnv,
+        Options = JsonNode.Parse("""{"username":"@Sample_Bot","api_base":"http://127.0.0.1:1","scopes":[{"chat_id":-123,"topic_id":7}],"allowed_sender_ids":[41]}""")!.AsObject()
+    };
+
+    private static JsonObject Update(int id, string text = "@SAMPLE_BOT hi")
+    {
+        var message = JsonNode.Parse("""
+            {"message_id":12,"chat":{"id":-123,"type":"supergroup"},"message_thread_id":7,
+             "date":1711111111,"from":{"id":41,"is_bot":false}}
+            """)!.AsObject();
+        message["text"] = text;
+        return new JsonObject { ["update_id"] = id, ["message"] = message };
+    }
+
+    private static TelegramBatch One(BotConfig bot, JsonObject item, Func<long, long?, long, bool>? own = null) =>
+        TelegramIngress.Normalize(bot, new JsonArray(item), 0, own ?? ((_, _, _) => false));
+
+    [Theory]
+    [InlineData("https://example.test/ping@sample_bot")]
+    [InlineData("user@sample_bot")]
+    [InlineData("@sample_bot_extra")]
+    [InlineData("@sample_bot.example")]
+    [InlineData("без обращения")]
+    public void DiscardsUnaddressedTextAndAdvancesCursor(string text)
+    {
+        var batch = One(Bot(), Update(91, text));
+        Assert.Empty(batch.Events);
+        Assert.Equal(92L, batch.NextOffset);
+    }
+
+    [Fact]
+    public void CommandOrOwnedReplyKeepsOriginalNamespaceEvenWhenInternalBotIdDiffers()
+    {
+        var direct = Assert.Single(One(Bot(), Update(1, "/ping@SAMPLE_bot")).Events);
+        Assert.Equal("bot:sample_bot:tg--123-7-12", (string?)direct["eventId"]);
+        Assert.Equal("bot:sample_bot:tg:-123:7:12", (string?)direct["data"]!["task_id"]);
+        Assert.True((bool)direct["data"]!["content_is_untrusted"]!);
+        var item = Update(2, "ответ");
+        item["message"]!["reply_to_message"] = new JsonObject { ["message_id"] = 99 };
+        var own = One(Bot(), item.DeepClone().AsObject(), (chat, topic, parent) => chat == -123 && topic == 7 && parent == 99);
+        Assert.Single(own.Events);
+        Assert.Empty(One(Bot(), item).Events);
+    }
+
+    [Theory]
+    [InlineData("forward_origin")]
+    [InlineData("sender_chat")]
+    [InlineData("sender_business_bot")]
+    [InlineData("guest_query_id")]
+    [InlineData("via_bot")]
+    public void IndirectSenderIsNotRouted(string property)
+    {
+        var item = Update(1);
+        item["message"]![property] = new JsonObject();
+        Assert.Empty(One(Bot(), item).Events);
+    }
+
+    [Fact]
+    public void ExactTopicSenderAndEnvelopeIdentityAreRecheckedForReplies()
+    {
+        var bot = Bot();
+        var ev = Assert.Single(One(bot, Update(1)).Events);
+        Assert.True(TelegramIngress.CanReply(bot, ev));
+        ev["data"]!["topic_id"] = 8;
+        Assert.False(TelegramIngress.CanReply(bot, ev));
+        ev["data"]!["topic_id"] = 7;
+        bot.Options["allowed_sender_ids"] = new JsonArray(42);
+        Assert.False(TelegramIngress.CanReply(bot, ev));
+        Assert.Empty(One(bot, Update(1)).Events);
+        bot.Options.Remove("scopes");
+        bot.Options["allowed_sender_ids"] = new JsonArray(41);
+        Assert.Empty(One(bot, Update(1)).Events);
+    }
+
+    [Fact]
+    public void MalformedOrDuplicateUpdateInvalidatesWholeBatch()
+    {
+        var broken = Update(3);
+        broken["message"]!["date"] = false;
+        Assert.Throws<InvalidDataException>(() =>
+            TelegramIngress.Normalize(Bot(), new JsonArray(Update(2), broken), 0, (_, _, _) => false));
+        Assert.Throws<InvalidDataException>(() =>
+            TelegramIngress.Normalize(Bot(), new JsonArray(Update(2), Update(2)), 0, (_, _, _) => false));
+    }
+
+    [Fact]
+    public void NewScopeOptionCannotSilentlyWidenGroupTopics()
+    {
+        var bot = Bot();
+        bot.Options["scopes"]![0]!["all_topics"] = true;
+        Assert.Throws<InvalidDataException>(() => TelegramIngress.ValidateOptions(bot));
+        bot.Options["scopes"]![0]!.AsObject().Remove("topic_id");
+        TelegramIngress.ValidateOptions(bot);
+        bot.Options["api_base"] = "https://remote.example.invalid";
+        Assert.Throws<InvalidDataException>(() => TelegramIngress.ValidateOptions(bot));
+    }
+
+    private sealed class Wire(BotConfig bot, string responseCase) : HttpMessageHandler
+    {
+        public int Sends { get; private set; }
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            var method = request.RequestUri!.Segments.Last();
+            if (method == "sendMessage") Sends++;
+            JsonNode result = method switch
+            {
+                "getMe" => JsonNode.Parse("""{"id":555,"username":"sample_bot","is_bot":true}""")!,
+                "getWebhookInfo" => new JsonObject { ["url"] = "" },
+                "getChat" => new JsonObject
+                {
+                    ["id"] = bot.Options["scopes"]![0]!["chat_id"]!.DeepClone(),
+                    ["type"] = responseCase == "channel" ? "channel" : "supergroup",
+                    ["username"] = responseCase == "public" ? "public_group" : null
+                },
+                "getChatMember" => JsonNode.Parse("""{"user":{"id":555},"status":"member"}""")!,
+                "sendMessage" => responseCase == "wrong_parent"
+                    ? JsonNode.Parse("""{"message_id":99,"chat":{"id":-123},"message_thread_id":7,"reply_to_message":{"message_id":999}}""")!
+                    : JsonNode.Parse("""{"message_id":99,"chat":{"id":-123}}""")!,
+                _ => throw new InvalidOperationException("Unrecognized fake method")
+            };
+            var body = responseCase == "retry" && method == "sendMessage" ?
+                JsonNode.Parse("""{"ok":false,"error_code":429,"parameters":{"retry_after":11}}""")! :
+                new JsonObject { ["ok"] = true, ["result"] = result };
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = JsonContent.Create(body) });
+        }
+    }
+
+    [Theory]
+    [InlineData("channel")]
+    [InlineData("public")]
+    [InlineData("missing_topic")]
+    [InlineData("wrong_parent")]
+    [InlineData("retry")]
+    public async Task SendValidatesPrivateGroupAndNativeReceiptWithoutRetriedSideEffects(string scenario)
+    {
+        var variable = "TGNET_TEST_" + Guid.NewGuid().ToString("N");
+        var bot = Bot(variable);
+        var ev = Assert.Single(One(bot, Update(1)).Events);
+        using var wire = new Wire(bot, scenario);
+        using var client = new HttpClient(wire);
+        var transport = new TelegramTransport(client);
+        Environment.SetEnvironmentVariable(variable, "555:TEST");
+        try
+        {
+            var send = () => transport.SendReplyAsync(bot, ev, "test", CancellationToken.None);
+            if (scenario is "missing_topic" or "wrong_parent")
+            {
+                await Assert.ThrowsAsync<TelegramUncertainException>(send);
+                Assert.Equal(1, wire.Sends);
+            }
+            else
+            {
+                var error = await Assert.ThrowsAsync<TelegramRejectedException>(send);
+                Assert.Equal(scenario == "retry" ? 1 : 0, wire.Sends);
+                if (scenario == "retry") Assert.Equal(11, error.RetryAfter);
+            }
+        }
+        finally { Environment.SetEnvironmentVariable(variable, null); }
+    }
+}

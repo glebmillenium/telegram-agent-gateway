@@ -1,0 +1,5 @@
+<Solution>
+  <Project Path="src/Gateway/Gateway.csproj" />
+  <Project Path="tests/CodexFixture/CodexFixture.csproj" />
+  <Project Path="tests/Gateway.Tests/Gateway.Tests.csproj" />
+</Solution>
