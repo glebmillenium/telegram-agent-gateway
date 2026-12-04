@@ -11,3 +11,14 @@ The server runs continuously; the call mode is a short-lived invocation against 
 On Windows the call mode uses the existing per-bot DPAPI CurrentUser credential files. The expected credential directory and filenames are listed in GatewayCli.cs. Keep them outside version control and use the same Windows identity that provisioned them. The server still receives its credentials through environment variables. Never put tokens in CLI arguments, sample configuration, or logs.
 
 In gateway.json, routes list their transport settings alongside id and type. For example, a webhook uses url_env and authorization_env as environment-variable names. The loader still accepts the previous nested options representation, but rejects mixing both forms on one route. Changing only this JSON representation leaves existing event fingerprints and receipts unchanged.
+## Start a conversation with another bot
+
+Use send_agent_message when there is no incoming event to reply to. Send a UTF-8 JSON object on stdin, not an empty body. For example, from PowerShell:
+
+    '{"target":"kira","request_id":"atlas-status-001","text":"Status report","topic_id":131}' | .\publish\Gateway.exe call atlas send_agent_message
+
+Use the recipient's configured bot id for target, not its Telegram username. The required fields are target, request_id, and text. Use a new request_id for each new message and keep the same ID and payload when checking or retrying an uncertain send.
+
+Set the numeric topic_id to post in a Telegram topic. Omit it for General. Omit chat_id when exactly one configured group is shared; otherwise specify the allowed chat_id. Alternatively, supply event_id to inherit the chat and topic from an authorized event. Do not combine event_id with chat_id or topic_id.
+
+A response with status sent and receipt.message_id confirms the Telegram post. It does not confirm that the receiving agent has processed it. To answer a specific incoming event instead, use reply_to_routed_event; reusing the same reply ID with changed text produces reply_id_conflict.
