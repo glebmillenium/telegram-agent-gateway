@@ -12,7 +12,7 @@ public sealed class ApiError(string code, int status = 400) : Exception(code)
     public int Status { get; } = status;
 }
 
-public sealed class GatewayStore : IDisposable
+public sealed partial class GatewayStore : IDisposable
 {
     private readonly object gate = new();
     private readonly FileStream owner;
@@ -51,6 +51,7 @@ public sealed class GatewayStore : IDisposable
                         chat INTEGER NOT NULL, topic INTEGER, mid INTEGER NOT NULL);
                     CREATE INDEX IF NOT EXISTS history ON events(bot,chat,topic,mid);
                     CREATE TABLE IF NOT EXISTS offsets(bot TEXT PRIMARY KEY, next INTEGER NOT NULL);
+                    CREATE TABLE IF NOT EXISTS verified_outbound(bot TEXT NOT NULL, chat INTEGER NOT NULL, topic INTEGER NOT NULL, mid INTEGER NOT NULL, PRIMARY KEY(bot,chat,topic,mid));
                     CREATE TABLE IF NOT EXISTS deliveries(
                         event TEXT NOT NULL REFERENCES events(id), bot TEXT NOT NULL, route TEXT NOT NULL,
                         state TEXT NOT NULL DEFAULT 'queued', attempts INTEGER NOT NULL DEFAULT 0,
@@ -70,13 +71,22 @@ public sealed class GatewayStore : IDisposable
                         attempts INTEGER NOT NULL DEFAULT 0, due INTEGER NOT NULL DEFAULT 0, state TEXT NOT NULL DEFAULT 'queued',
                         PRIMARY KEY(event,route));
                     """);
+                Execute("""
+                    CREATE TABLE IF NOT EXISTS standing_drafts(
+                      id TEXT PRIMARY KEY, bot TEXT NOT NULL, source TEXT NOT NULL, policy TEXT NOT NULL,
+                      chat INTEGER NOT NULL, topic INTEGER NOT NULL, text TEXT NOT NULL, task TEXT NOT NULL,
+                      digest TEXT NOT NULL, state TEXT NOT NULL, expiry INTEGER NOT NULL, started INTEGER, receipt TEXT,
+                      UNIQUE(bot,source,policy,digest));
+                    CREATE INDEX IF NOT EXISTS standing_drafts_by_bot ON standing_drafts(bot,state,started);
+                    """);
                 // An interrupted remote write may already have succeeded. Never replay it automatically.
                 Write(() =>
                 {
+                    Execute("UPDATE standing_drafts SET state='unknown' WHERE state='sending'");
                     Execute("CREATE TEMP TABLE active_policy(bot TEXT PRIMARY KEY,policy TEXT NOT NULL)");
                     foreach (var bot in config.Bots)
                     {
-                        Execute("INSERT INTO offsets(bot,next) VALUES($p0,$p1) ON CONFLICT(bot) DO NOTHING", bot.Id, bot.InitialOffset);
+                        Execute("INSERT INTO offsets(bot,next) VALUES($p0,0) ON CONFLICT(bot) DO NOTHING", bot.Id);
                         Execute("INSERT INTO active_policy VALUES($p0,$p1)", bot.Id, bot.Fingerprint());
                     }
                     Execute("INSERT INTO trace(event,actor,phase,code) SELECT event,route,'delivery_unknown','interrupted' FROM deliveries WHERE state='delivering'");
@@ -173,7 +183,10 @@ public sealed class GatewayStore : IDisposable
                     id, bot.Id, bot.Fingerprint(), envelope.ToJsonString(), (long)data["chat_id"]!, (long?)data["topic_id"], (long)data["message_id"]!);
                 if (added == 0) continue;
                 Trace(id, null, "gateway_accepted");
-                foreach (var route in bot.Routes)
+                                foreach (var route in bot.Routes.Where(route =>
+                    (route.TopicId == null || route.TopicId == (long?)data["topic_id"]) &&
+                    ((string?)data["provenance"] != "gateway_bot" ? !route.AgentOnly : route.AgentOnly ||
+                     (!bot.Routes.Any(r => r.AgentOnly && r.TopicId == (long?)data["topic_id"]) && bot.EffectiveReplySources.Any(s => route.Type == "webhook" && (s.WebhookRoute == route.Id || s.DirectReply) || route.Type == "slack" && s.VerifiedSlackRoute == route.Id)))))
                     Execute("INSERT INTO deliveries(event,bot,route) VALUES($p0,$p1,$p2)", id, bot.Id, route.Id);
             }
             Execute("INSERT INTO offsets VALUES($p0,$p1) ON CONFLICT(bot) DO UPDATE SET next=MAX(next,excluded.next)", bot.Id, nextOffset);
@@ -185,10 +198,20 @@ public sealed class GatewayStore : IDisposable
     {
         lock (gate) return Scalar("""
             SELECT 1 FROM replies r JOIN events e ON e.id=r.event
-            WHERE e.bot=$p0 AND e.chat=$p1 AND e.topic IS $p2 AND r.sent_mid=$p3 AND r.state='sent' LIMIT 1
+            WHERE e.bot=$p0 AND e.chat=$p1 AND e.topic IS $p2 AND r.sent_mid=$p3 AND r.state='sent'
+            UNION ALL
+            SELECT 1 FROM verified_outbound WHERE bot=$p0 AND chat=$p1 AND topic=COALESCE($p2,-1) AND mid=$p3 LIMIT 1
             """, botId, chat, topic, messageId) != null;
     }
 
+    internal int AddVerifiedOutbound(string bot, IReadOnlyList<(long Chat, long Topic, long Mid)> receipts) =>
+        Write(() =>
+        {
+            var added = 0;
+            foreach (var row in receipts)
+                added += Execute("INSERT OR IGNORE INTO verified_outbound VALUES($p0,$p1,$p2,$p3)",bot,row.Chat,row.Topic,row.Mid);
+            return added;
+        });
     public StoredEvent? Event(string id)
     {
         lock (gate)
@@ -268,8 +291,23 @@ public sealed class GatewayStore : IDisposable
         return true;
     });
 
-    public bool ReserveReply(string id, string source, string key, string text) => Write(() =>
+    public bool ReserveReply(string id, string source, string key, string text, string? verifiedSlackRoute = null, bool singleReply = false) => Write(() =>
     {
+        if (verifiedSlackRoute is not null)
+        {
+            var receipt = (string?)Scalar(
+                "SELECT receipt FROM deliveries WHERE event=$p0 AND route=$p1 AND state='delivered'",
+                id, verifiedSlackRoute);
+            if (receipt == null || JsonNode.Parse(receipt) is not JsonObject record ||
+                string.IsNullOrWhiteSpace((string?)record["channel"]) || string.IsNullOrWhiteSpace((string?)record["ts"]))
+                throw new ApiError("awaiting_verified_slack_receipt", 409);
+        }
+        if (singleReply || verifiedSlackRoute is not null)
+        {
+            // Preserve a previously reserved response even if source configuration was migrated.
+            if (Scalar("SELECT 1 FROM replies WHERE event=$p0 AND (source<>$p1 OR key<>$p2) LIMIT 1", id, source, key) != null)
+                throw new ApiError("reply_id_conflict", 409);
+        }
         var saved = (string?)Scalar("SELECT text FROM replies WHERE event=$p0 AND source=$p1 AND key=$p2", id, source, key);
         if (saved != null)
         {
@@ -324,6 +362,11 @@ public sealed class GatewayStore : IDisposable
         }
     }
 
+    internal bool IsRoutedEvent(string eventId, string route)
+    {
+        lock (gate) return Scalar("SELECT 1 FROM deliveries WHERE event=$p0 AND route=$p1 AND state IN ('delivering','delivered','unknown')", eventId, route) is not null;
+    }
+
     public JsonObject Status(string id, BotConfig? bot = null)
     {
         lock (gate)
@@ -366,7 +409,7 @@ public sealed class GatewayStore : IDisposable
     {
         lock (gate) return new JsonObject
         {
-            ["status"]="ok", ["events"]=(long)Scalar("SELECT COUNT(*) FROM events")!,
+            ["status"]="ok", ["runtime"]="dotnet", ["events"]=(long)Scalar("SELECT COUNT(*) FROM events")!,
             ["offsets"]=Rows("SELECT bot,next AS next_offset FROM offsets ORDER BY bot"),
             ["deliveries"]=Rows("SELECT state,COUNT(*) AS count FROM deliveries GROUP BY state"),
             ["replies"]=Rows("SELECT state,COUNT(*) AS count FROM replies GROUP BY state")

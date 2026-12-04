@@ -3,6 +3,10 @@
     <RuntimeIdentifiers>win-x64</RuntimeIdentifiers>
   </PropertyGroup>
   <ItemGroup>
+    <Reference Include="System.Security.Cryptography.ProtectedData">
+      <HintPath>$(MSBuildToolsPath)/System.Security.Cryptography.ProtectedData.dll</HintPath>
+      <Private>true</Private>
+    </Reference>
     <PackageReference Include="Microsoft.Data.Sqlite" Version="10.0.15" />
   </ItemGroup>
 </Project>

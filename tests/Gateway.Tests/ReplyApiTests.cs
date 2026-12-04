@@ -28,7 +28,7 @@ public sealed class ReplyApiTests
             object result;
             switch (request.RequestUri.Segments.Last())
             {
-                case "getMe": result = new { id=555, is_bot=true, username="fixture_bot" }; break;
+                case "getMe": result = request.RequestUri.AbsolutePath.Contains("556:TEST", StringComparison.Ordinal) ? new { id=556, is_bot=true, username="target_bot" } : new { id=555, is_bot=true, username="fixture_bot" }; break;
                 case "getWebhookInfo": result = new { url="" }; break;
                 case "getChat": result = new { id=-12345, type="supergroup" }; break;
                 case "getChatMember": result = new { user=new { id=555 }, status="member" }; break;
@@ -43,7 +43,7 @@ public sealed class ReplyApiTests
                     Sends.Enqueue(data!);
                     await Task.Delay(30, ct);
                     if (LoseReceipt) throw new HttpRequestException("fixture lost response");
-                    result = new { chat=new { id=-12345 }, message_thread_id=17, message_id=1000+Sends.Count,
+                    result = new { chat=new { id=-12345 }, message_thread_id=(long?)data!["message_thread_id"], message_id=1000+Sends.Count,
                         reply_to_message=new { message_id=81 } };
                     break;
                 default: throw new InvalidOperationException("Unexpected outgoing method");
@@ -59,8 +59,13 @@ public sealed class ReplyApiTests
         public readonly TelegramFixture Telegram = new();
         public GatewayConfig Config { get; }
         public WebApplication? App;
+        private sealed class AcceptWebhook : HttpMessageHandler
+        {
+            protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct) =>
+                Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK));
+        }
         public HttpClient Client { get; } = new(new HttpClientHandler { UseProxy=false, AllowAutoRedirect=false });
-        public Instance()
+        public Instance(bool standing = false, bool webhook = false, bool directReply = false, bool agent = false)
         {
             using var probe = new TcpListener(IPAddress.Loopback, 0);
             probe.Start();
@@ -69,17 +74,36 @@ public sealed class ReplyApiTests
             Environment.SetEnvironmentVariable(stem + "_REPLY", Credential);
             Environment.SetEnvironmentVariable(stem + "_OTHER", OtherCredential);
             Config = new GatewayConfig { Port=port, StateDirectory=temp.FullName, Bots=[
-                new BotConfig { Id="fixture", TokenEnv=stem + "_BOT", Polling=true, ReplySources=[
-                    new("first", stem + "_REPLY"), new("second", stem + "_OTHER")], Options=JsonNode.Parse("""
+                new BotConfig { Id="fixture", TokenEnv=stem + "_BOT", ReplyTokenEnv=directReply ? stem + "_REPLY" : null, StandingDestination=directReply && standing ? new(-12345,17) : null, ReplySources=directReply ? [] : [
+                    standing ? new("first", stem + "_REPLY", StandingChat:-12345, StandingTopic:17)
+                    : new("first", stem + "_REPLY", WebhookRoute:webhook ? "grok" : null), new("second", stem + "_OTHER")],
+                    Routes=webhook ? [new RouteConfig { Id="grok", Type="webhook", Options=new()
+                    {
+                        ["url"]="https://example.com/fixture", ["bearer_env"]=stem+"_OTHER", ["accept_status"]="200"
+                    } }] : [], Options=JsonNode.Parse("""
                     {"username":"fixture_bot","scopes":[{"chat_id":-12345,"topic_id":17}],"allowed_sender_ids":[41]}
                     """)!.AsObject() }
             ] };
+            if (agent)
+            {
+                Config.Bots[0].Options["expected_bot_id"] = 555L;
+                Config.Bots[0].Options["scopes"] = JsonNode.Parse("""[{"chat_id":-12345}]""");
+                Environment.SetEnvironmentVariable(stem + "_BOT2", "556:TEST");
+                Config.Bots.Add(new BotConfig { Id="target", TokenEnv=stem + "_BOT2", Options=JsonNode.Parse("""
+                    {"username":"target_bot","expected_bot_id":556,"scopes":[{"chat_id":-12345}]}
+                    """)!.AsObject() });
+            }
             Client.BaseAddress = new Uri(Config.ApiBase);
             Client.Timeout = TimeSpan.FromSeconds(10);
         }
         public async Task StartAsync()
         {
-            App = GatewayApp.Build(Config, services => services.AddSingleton(_ => new HttpClient(Telegram, disposeHandler:false)));
+            App = GatewayApp.Build(Config, services =>
+            {
+                services.AddSingleton(_ => new HttpClient(Telegram, disposeHandler:false));
+                if (Config.Bots[0].Routes.Count != 0)
+                    services.AddKeyedSingleton<HttpClient>("webhook", (_, _) => new HttpClient(new AcceptWebhook()));
+            });
             await App.StartAsync();
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
             var store = App.Services.GetRequiredService<GatewayStore>();
@@ -106,9 +130,173 @@ public sealed class ReplyApiTests
             await StopAsync();
             Client.Dispose();
             Telegram.Dispose();
-            foreach (var suffix in new[] { "_BOT","_REPLY","_OTHER" }) Environment.SetEnvironmentVariable(stem + suffix, null);
+            foreach (var suffix in new[] { "_BOT","_BOT2","_REPLY","_OTHER" }) Environment.SetEnvironmentVariable(stem + suffix, null);
             temp.Delete(true);
         }
+    }
+
+    [Fact]
+    public async Task HealthIdentifiesDotNetForTheWindowsTray()
+    {
+        await using var instance = new Instance();
+        await instance.StartAsync();
+        var health = await instance.Client.GetFromJsonAsync<JsonObject>("/health");
+        Assert.Equal("dotnet", (string?)health?["runtime"]);
+        Assert.Equal("ok", (string?)health?["status"]);
+    }
+
+    [Fact]
+    public async Task BotReplyWorksWithoutSlackReceiptAndKeepsOriginalDestination()
+    {
+        await using var instance = new Instance(directReply:true);
+        await instance.StartAsync();
+        var wrong = await instance.PostAsync("/mcp", Rpc("reply_to_routed_event", new { event_id=Id+"0", text="bad" }));
+        Assert.True((bool)wrong["result"]!["isError"]!);
+        var read = await instance.PostAsync("/mcp", Rpc("get_routed_event", new { event_id=Id }));
+        Assert.Equal(Id,(string?)read["result"]!["structuredContent"]!["eventId"]);
+        var reply = Rpc("reply_to_routed_event",new { event_id=Id, reply_id="final", text="done" });
+        var a = (await instance.PostAsync("/mcp",reply))["result"]!["structuredContent"]!;
+        var b = (await instance.PostAsync("/mcp",reply))["result"]!["structuredContent"]!;
+        Assert.Equal("sent",(string?)a["status"]);
+        Assert.True(JsonNode.DeepEquals(a["receipt"], b["receipt"]));
+        var send = Assert.Single(instance.Telegram.Sends);
+        Assert.Equal(-12345, (long)send["chat_id"]!);
+        Assert.Equal(17, (long)send["message_thread_id"]!);
+        Assert.Equal(81, (long)send["reply_parameters"]!["message_id"]!);
+    }
+
+    [Fact]
+    public async Task OneBotCredentialCanReplyAndKeepItsSeparateStandingDestination()
+    {
+        await using var instance = new Instance(standing:true, directReply:true);
+        await instance.StartAsync();
+        var standing = Rpc("send_message", new { request_id="lesson-unified", text="new lesson" });
+        var a = (await instance.PostAsync("/mcp",standing))["result"]!["structuredContent"]!;
+        Assert.Equal("sent", (string?)a["status"]);
+        Assert.Null(Assert.Single(instance.Telegram.Sends)["reply_parameters"]);
+        await instance.StopAsync();
+        await instance.StartAsync();
+        var again = (await instance.PostAsync("/mcp",standing))["result"]!["structuredContent"]!;
+        Assert.True(JsonNode.DeepEquals(a,again));
+        var b = (await instance.PostAsync("/mcp", Rpc("reply_to_routed_event",new { event_id=Id, text="done" })))["result"]!["structuredContent"]!;
+        Assert.Equal("sent", (string?)b["status"]);
+        Assert.Equal(2,instance.Telegram.Sends.Count);
+    }
+
+    [Fact]
+    public async Task AgentUsesSharedGroupAndContextWithoutFixedTopic()
+    {
+        await using var instance = new Instance(directReply:true, agent:true);
+        await instance.StartAsync();
+        var forbidden = Rpc("send_agent_message",new { target="target", request_id="x", text="test", chat_id=-9999 });
+        var denied=(await instance.PostAsync("/mcp",forbidden))["result"]!;
+        Assert.True((bool)denied["isError"]!);
+        Assert.Empty(instance.Telegram.Sends);
+        var standalone=Rpc("send_agent_message",new { target="target", request_id="standalone", text="test" });
+        var a=(await instance.PostAsync("/mcp",standalone))["result"]!["structuredContent"]!;
+        Assert.Equal("sent",(string?)a["status"]);
+        Assert.Null(Assert.Single(instance.Telegram.Sends)["message_thread_id"]);
+        var b=(await instance.PostAsync("/mcp",standalone))["result"]!["structuredContent"]!;
+        Assert.Equal((long)a["receipt"]!["message_id"]!,(long)b["receipt"]!["message_id"]!);
+        Assert.Single(instance.Telegram.Sends);
+        var contextual=Rpc("send_agent_message",new { target="target", request_id="contextual", text="test", event_id=Id });
+        var c=(await instance.PostAsync("/mcp",contextual))["result"]!["structuredContent"]!;
+        Assert.Equal("sent",(string?)c["status"]);
+        Assert.Equal(17,(long)instance.Telegram.Sends.Last()["message_thread_id"]!);
+    }
+
+    [Fact]
+    public async Task GrokCanReadOnlyOwnRoutedEventAndReplyOnce()
+    {
+        await using var instance = new Instance(webhook:true);
+        await instance.StartAsync();
+        var request = Rpc("get_routed_event",new { event_id=Id });
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        JsonObject observed;
+        do
+        {
+            observed = await instance.PostAsync("/mcp",request);
+            if (!(bool)observed["result"]!["isError"]!) break;
+            await Task.Delay(20,limit.Token);
+        } while (true);
+        Assert.Equal(Id,(string?)observed["result"]!["structuredContent"]!["eventId"]);
+        Assert.Equal(81,(int?)observed["result"]!["structuredContent"]!["data"]!["message_id"]);
+        var denied = await instance.PostAsync("/mcp",request,OtherCredential);
+        Assert.True((bool)denied["result"]!["isError"]!);
+        var wrong = await instance.PostAsync("/mcp",Rpc("get_routed_event",new { event_id=Id+"0" }));
+        Assert.True((bool)wrong["result"]!["isError"]!);
+        var reply = Rpc("reply_to_routed_event",new { event_id=Id, reply_id="final", text="done" });
+        var a = (await instance.PostAsync("/mcp",reply))["result"]!["structuredContent"]!;
+        var b = (await instance.PostAsync("/mcp",reply))["result"]!["structuredContent"]!;
+        Assert.Equal("sent",(string?)a["status"]);
+        Assert.True(JsonNode.DeepEquals(a["receipt"], b["receipt"]));
+        Assert.Single(instance.Telegram.Sends);
+    }
+
+    [Fact]
+    public async Task DirectSendUsesFixedTopicAndStableRequestIdAcrossRestart()
+    {
+        await using var instance = new Instance(standing:true);
+        await instance.StartAsync();
+        var wrong = await instance.PostAsync("/mcp", Rpc("send_message", new { request_id="lesson-1",text="x",topic_id=18 }));
+        Assert.True((bool)wrong["result"]!["isError"]!);
+        Assert.Empty(instance.Telegram.Sends);
+        var call = Rpc("send_message", new { request_id="lesson-1", text="new lesson" });
+        var result = (await instance.PostAsync("/mcp", call))["result"]!["structuredContent"]!;
+        Assert.Equal("sent",(string?)result["status"]);
+        Assert.Null(result["draft_id"]);
+        Assert.Equal(17,(int?)result["receipt"]!["topic_id"]);
+        await instance.StopAsync();
+        await instance.StartAsync();
+        var repeated = (await instance.PostAsync("/mcp", call))["result"]!["structuredContent"]!;
+        Assert.True(JsonNode.DeepEquals(result,repeated));
+        var conflict = await instance.PostAsync("/mcp", Rpc("send_message",new { request_id="lesson-1",text="changed" }));
+        Assert.Equal("request_id_conflict",(string?)conflict["result"]?["structuredContent"]?["error"]);
+        Assert.Single(instance.Telegram.Sends);
+    }
+
+    [Fact]
+    public async Task StandingDraftUsesFixedTopicAndNeverResendsUponRepeat()
+    {
+        await using var instance = new Instance(standing:true);
+        await instance.StartAsync();
+        var denied = await instance.PostAsync("/mcp", Rpc("create_draft", new { chat_id=-12345, topic_id=18, text="wrong scope" }));
+        Assert.True((bool)denied["result"]!["isError"]!);
+        var body = Rpc("create_draft", new { chat_id=-12345, topic_id=17, text="new lesson", task_id="fixture-day" });
+        var first = (await instance.PostAsync("/mcp", body))["result"]!["structuredContent"]!;
+        var second = (await instance.PostAsync("/mcp", body))["result"]!["structuredContent"]!;
+        var draftId = (string)first["draft_id"]!;
+        Assert.Equal("pending-scoped-send", (string?)first["status"]);
+        Assert.Equal(draftId, (string?)second["draft_id"]);
+        var send = Rpc("send_draft", new { draft_id=draftId });
+        var sent = (await instance.PostAsync("/mcp",send))["result"]!["structuredContent"]!;
+        var again = (await instance.PostAsync("/mcp",send))["result"]!["structuredContent"]!;
+        Assert.Equal("sent", (string?)sent["status"]);
+        Assert.Equal(17, (long?)sent["receipt"]?["topic_id"]);
+        Assert.Equal((long?)sent["receipt"]?["message_id"],(long?)again["receipt"]?["message_id"]);
+        Assert.Null(Assert.Single(instance.Telegram.Sends)["reply_parameters"]);
+        var read = (await instance.PostAsync("/mcp",Rpc("get_draft_status",new { draft_id=draftId })))["result"]!["structuredContent"]!;
+        Assert.Equal((long?)sent["receipt"]?["message_id"],(long?)read["receipt"]?["message_id"]);
+    }
+
+    [Fact]
+    public async Task StandingUncertainSendIsNotReplayedAndBlocksNewDraftOnRestart()
+    {
+        await using var instance = new Instance(standing:true);
+        await instance.StartAsync();
+        instance.Telegram.LoseReceipt = true;
+        var first = (await instance.PostAsync("/mcp",Rpc("create_draft", new { chat_id=-12345, topic_id=17,text="first" })))["result"]!["structuredContent"]!;
+        var send = Rpc("send_draft",new { draft_id=(string)first["draft_id"]! });
+        var uncertain = (await instance.PostAsync("/mcp",send))["result"]!["structuredContent"]!;
+        Assert.Equal("unknown",(string?)uncertain["status"]);
+        await instance.StopAsync();
+        await instance.StartAsync();
+        var replay = (await instance.PostAsync("/mcp",send))["result"]!["structuredContent"]!;
+        Assert.Equal("unknown",(string?)replay["status"]);
+        var newer = (await instance.PostAsync("/mcp",Rpc("create_draft",new { chat_id=-12345,topic_id=17,text="next" })))["result"]!["structuredContent"]!;
+        var blocked = await instance.PostAsync("/mcp",Rpc("send_draft",new { draft_id=(string)newer["draft_id"]! }));
+        Assert.Equal("previous_send_unresolved",(string?)blocked["result"]?["structuredContent"]?["error"]);
+        Assert.Single(instance.Telegram.Sends);
     }
 
     private static JsonObject Rpc(string name, object arguments)

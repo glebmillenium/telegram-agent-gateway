@@ -26,7 +26,7 @@ internal static class RouteOptions
         string[] keys = route.Type switch
         {
             "slack" => ["channel", "app_id", "bot_id", "token_env"],
-            "webhook" => ["url", "bearer_env", "authorization_env"],
+            "webhook" => ["url", "url_env", "bearer_env", "authorization_env", "accept_status"],
             "codex" => ["executable", "reply_token_env"],
             _ => throw new InvalidDataException("Unknown route type")
         };
@@ -43,7 +43,7 @@ internal static class RouteOptions
                      key.EndsWith("_env", StringComparison.Ordinal) && !GatewayConfig.ValidEnv(text))
                 throw new InvalidDataException("Invalid route option: " + route.Id);
         }
-        if (keys.Any(key => key is not ("reply_token_env" or "bearer_env" or "authorization_env") && !options.ContainsKey(key)))
+        if (keys.Any(key => key is not ("reply_token_env" or "bearer_env" or "authorization_env" or "url" or "url_env" or "accept_status") && !options.ContainsKey(key)))
             throw new InvalidDataException("Missing route option: " + route.Id);
         if (route.Type == "slack" && (!Regex.IsMatch((string)options["channel"]!, @"\A[CG][A-Z0-9]{4,39}\z") ||
             !Regex.IsMatch((string)options["app_id"]!, @"\AA[A-Z0-9]{4,39}\z") ||
@@ -53,11 +53,26 @@ internal static class RouteOptions
         {
             if (options.ContainsKey("bearer_env") == options.ContainsKey("authorization_env"))
                 throw new InvalidDataException("Webhook requires exactly one credential reference");
-            try { _ = RouteHttp.WebhookUri((string)options["url"]!); }
+            if (options.ContainsKey("url") == options.ContainsKey("url_env"))
+                throw new InvalidDataException("Webhook requires exactly one destination reference");
+            if (options.ContainsKey("accept_status") && (string?)options["accept_status"] != "200")
+                throw new InvalidDataException("Only a strict HTTP 200 acknowledgement is supported");
+            try { _ = WebhookDestination(options); }
             catch (RouteDeliveryException e) { throw new InvalidDataException(e.Message); }
         }
         if (route.Type == "codex" && !ToolFreeCodexRunner.IsExecutablePath((string)options["executable"]!))
             throw new InvalidDataException("Invalid Codex executable path");
+    }
+
+    internal static Uri WebhookDestination(JsonObject options)
+    {
+        if (options.ContainsKey("url_env"))
+        {
+            var value = Environment.GetEnvironmentVariable(Required(options, "url_env"));
+            if (string.IsNullOrWhiteSpace(value)) throw new RouteDeliveryException("rejected", "webhook_destination_unavailable");
+            return RouteHttp.WebhookUri(value);
+        }
+        return RouteHttp.WebhookUri(Required(options, "url"));
     }
 
     internal static string Required(JsonObject options, string key)

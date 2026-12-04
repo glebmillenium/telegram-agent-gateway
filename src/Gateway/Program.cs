@@ -11,9 +11,105 @@ public static class Program
 {
     public static async Task<int> Main(string[] args)
     {
+        if (args.Length != 0 && args[0] == "call")
+            return await GatewayCli.RunAsync(args[1..]);
+        if (args.Length != 0 && args[0] == "serve")
+        {
+            if (args is not ["serve", "--config", _])
+            {
+                Console.Error.WriteLine("Usage: Gateway serve --config <file.json>");
+                return 2;
+            }
+            args = args[1..];
+        }
+
+        if (args is ["--import-outbound", var configFile, var botId, var sourceDatabase, var expectedOffset])
+        {
+            try
+            {
+                var migrationConfig = GatewayConfig.Load(configFile);
+                var bot = migrationConfig.Bots.Single(b => b.Id == botId);
+                if (!long.TryParse(expectedOffset, out var offset) || offset <= 0) throw new InvalidDataException("A verified initial offset is required.");
+                using var legacy = new Microsoft.Data.Sqlite.SqliteConnection(new Microsoft.Data.Sqlite.SqliteConnectionStringBuilder
+                {
+                    DataSource = Path.GetFullPath(sourceDatabase), Mode = Microsoft.Data.Sqlite.SqliteOpenMode.ReadOnly, Pooling = false
+                }.ToString());
+                legacy.Open();
+                using var query = legacy.CreateCommand();
+                query.CommandText = "SELECT value FROM gw_meta WHERE key='cursor'";
+                if (!long.TryParse(query.ExecuteScalar()?.ToString(), out var previous) || previous != offset)
+                    throw new InvalidDataException("Cursor does not match.");
+                var scopes = TelegramIngress.Scopes(bot).OfType<JsonObject>().ToList();
+                query.CommandText = "SELECT chat,topic,mid FROM gw_outbound_links ORDER BY chat,topic,mid";
+                using var rows = query.ExecuteReader();
+                var receipts = new List<(long Chat,long Topic,long Mid)>();
+                while (rows.Read())
+                {
+                    var chat = rows.GetInt64(0); var topic = rows.GetInt64(1); var mid = rows.GetInt64(2);
+                    if (mid > 0 && topic is -1 or > 0 && scopes.Any(scope => (long?)scope["chat_id"] == chat &&
+                        ((bool?)scope["all_topics"] == true || ((long?)scope["topic_id"] ?? -1) == topic)))
+                        receipts.Add((chat,topic,mid));
+                }
+                using var target = new GatewayStore(migrationConfig);
+                Console.WriteLine(JsonSerializer.Serialize(new { bot = bot.Id, imported = target.AddVerifiedOutbound(bot.Id,receipts) }));
+                return 0;
+            }
+            catch (Exception error)
+            {
+                Console.Error.WriteLine($"Outbound receipt import failed ({error.GetType().Name}).");
+                return 1;
+            }
+        }
+        if (args is ["--migrate-reply-config", var oldConfig, var newConfig])
+        {
+            try
+            {
+                var count = ReplyConfigMigration.Run(GatewayConfig.Load(oldConfig, verifyRouteEnvironment: false), GatewayConfig.Load(newConfig, verifyRouteEnvironment: false));
+                Console.WriteLine(JsonSerializer.Serialize(new { migrated = count }));
+                return 0;
+            }
+            catch (Exception error)
+            {
+                var code = error is InvalidDataException ? error.Message : error.GetType().Name; Console.Error.WriteLine($"Reply configuration migration failed ({code}).");
+                return 1;
+            }
+        }
+        if (args is ["--verify-telegram", var probeFile])
+        {
+            try
+            {
+                var probeConfig = GatewayConfig.Load(probeFile);
+                using var http = RouteHttp.CreateClient();
+                var transport = new TelegramTransport(http);
+                var results = await Task.WhenAll(probeConfig.Bots.Select(async bot =>
+                {
+                    try
+                    {
+                        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(25));
+                        await transport.VerifyConnectionAsync(bot, timeout.Token);
+                        return new { bot = bot.Id, connected = true, category = "verified", code = (int?)null };
+                    }
+                    catch (TelegramRejectedException error)
+                    {
+                        return new { bot = bot.Id, connected = false, category = "telegram_rejected", code = error.Code };
+                    }
+                    catch (Exception error)
+                    {
+                        return new { bot = bot.Id, connected = false, category = error.GetType().Name, code = (int?)null };
+                    }
+                }));
+                Console.WriteLine(JsonSerializer.Serialize(results));
+                return results.Length > 0 && results.All(x => x.connected) ? 0 : 1;
+            }
+            catch (Exception error)
+            {
+                Console.Error.WriteLine($"Telegram verification failed ({error.GetType().Name}).");
+                return 1;
+            }
+        }
         if (args is not ["--config", var file])
         {
-            Console.Error.WriteLine("Usage: Gateway --config <file.json>");
+            Console.Error.WriteLine("Usage: Gateway serve --config <file.json> | Gateway call <bot> <operation>");
             return 2;
         }
         try
@@ -72,6 +168,8 @@ public static class GatewayApp
         builder.Services.AddSingleton<IRouteAdapter, CodexAdapter>();
         builder.Services.AddSingleton<LocalReplyClient>();
         builder.Services.AddSingleton<ReplyService>();
+        builder.Services.AddSingleton<StandingDraftService>();
+        builder.Services.AddSingleton<AgentChannel>();
         builder.Services.AddHostedService<TelegramPoller>();
         builder.Services.AddHostedService<RouteWorker>();
         builder.Services.AddHostedService<ReplyWorker>();
@@ -100,7 +198,7 @@ public static class GatewayApp
             throw new ApiError("unauthorized", 401);
         var digest = SHA256.HashData(Encoding.UTF8.GetBytes(header[7..]));
         foreach (var bot in config.Bots)
-        foreach (var source in bot.ReplySources)
+        foreach (var source in bot.EffectiveReplySources)
         {
             var secret = Environment.GetEnvironmentVariable(source.TokenEnv);
             if (string.IsNullOrEmpty(secret) || !CryptographicOperations.FixedTimeEquals(digest, SHA256.HashData(Encoding.UTF8.GetBytes(secret)))) continue;
@@ -138,7 +236,31 @@ public static class GatewayApp
                     body["params"] is not JsonObject parameters || parameters["arguments"] is not JsonObject args)
                     throw new ApiError("invalid_rpc");
                 input = args;
-                send = Required(parameters, "name") switch
+                var tool = Required(parameters, "name");
+                if (tool is "send_agent_message" or "get_agent_inbox" or "reply_to_agent_event" or "get_agent_event_status")
+                {
+                    var peers = http.RequestServices.GetRequiredService<AgentChannel>();
+                    return Rpc(id, await peers.CallAsync(bot, source, tool, input,
+                        http.RequestServices.GetRequiredService<IHostApplicationLifetime>().ApplicationStopping));
+                }
+                if (tool is "send_message" or "create_draft" or "send_draft" or "get_draft_status")
+                {
+                    if (source.StandingChat is null) throw new ApiError("standing_send_unavailable", 403);
+                    var service = http.RequestServices.GetRequiredService<StandingDraftService>();
+                    return Rpc(id, await service.CallAsync(bot, source, tool, input,
+                        http.RequestServices.GetRequiredService<IHostApplicationLifetime>().ApplicationStopping));
+                }
+                if (source.StandingChat is not null && source.WebhookRoute is null && !source.DirectReply && tool is not ("ping" or "status"))
+                    throw new ApiError("unsupported_tool", 403);
+                if (tool == "get_routed_event")
+                {
+                    if (source.WebhookRoute is null && !source.DirectReply) throw new ApiError("unsupported_tool", 403);
+                    if (input.Count != 1) throw new ApiError("invalid_arguments");
+                    var routedId = Required(input, "event_id");
+                    var captured = replies.Authorize(bot, routedId, source);
+                    return Rpc(id, (JsonObject)captured.Envelope.DeepClone());
+                }
+                send = tool switch
                 {
                     "reply_to_slack_event" or "reply_to_routed_event" => true,
                     "get_slack_event_status" or "get_routed_event_status" => false,
@@ -148,6 +270,7 @@ public static class GatewayApp
                 if ((string?)parameters["name"] is "ping" or "status")
                     return Rpc(id, new JsonObject { ["status"]="ok", ["bot_reference"]=TelegramIngress.Name(bot) });
             }
+            if (source.StandingChat is not null && source.WebhookRoute is null && !source.DirectReply) throw new ApiError("unsupported_tool", 403);
             string eventField = rpc ? "event_id" : "eventId";
             if (input.Any(p => p.Key != eventField && (!send || p.Key is not ("text" or "reply_id"))))
                 throw new ApiError("invalid_arguments");
@@ -162,7 +285,7 @@ public static class GatewayApp
             }
             else
             {
-                replies.Authorize(bot, eventId);
+                replies.Authorize(bot, eventId, source);
                 result = store.Status(eventId, bot);
             }
             return rpc ? Rpc(id, result) : Results.Json(result);

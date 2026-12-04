@@ -14,7 +14,7 @@ public sealed class WebhookAdapter(HttpClient http) : IRouteAdapter
     public async Task<RouteResult> DeliverAsync(DeliveryContext context, CancellationToken ct)
     {
         var options = context.Route.Options;
-        var uri = RouteHttp.WebhookUri(RouteOptions.Required(options, "url"));
+        var uri = RouteOptions.WebhookDestination(options);
         var body = context.Event.ToJsonString(WireJson);
         if (Encoding.UTF8.GetByteCount(body) > 65536)
             throw new RouteDeliveryException("rejected", "webhook_body_too_large");
@@ -28,6 +28,8 @@ public sealed class WebhookAdapter(HttpClient http) : IRouteAdapter
         {
             using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadline.Token);
             var status = (int)response.StatusCode;
+            if ((string?)options["accept_status"] == "200" && response.IsSuccessStatusCode && status != 200)
+                throw new RouteDeliveryException("unknown", "webhook_unexpected_ack");
             if (response.IsSuccessStatusCode)
                 return new RouteResult(new JsonObject { ["http_status"] = status, ["accepted"] = true });
             if (response.StatusCode == HttpStatusCode.TooManyRequests)

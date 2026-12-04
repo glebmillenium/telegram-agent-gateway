@@ -96,22 +96,27 @@ public sealed class RouteWorker(GatewayConfig config, GatewayStore store, IEnume
 public sealed class ReplyService(GatewayConfig config, GatewayStore store, TelegramTransport telegram,
     ILogger<ReplyService> logger)
 {
-    public StoredEvent Authorize(BotConfig bot, string id)
+    public StoredEvent Authorize(BotConfig bot, string id, ReplySource? source = null)
     {
         if (!Regex.IsMatch(id, @"\A[A-Za-z0-9_.:-]{1,128}\z") || store.Event(id) is not {} ev || !EventAccess.Allows(bot, ev))
+            throw new ApiError("event_unavailable", 404);
+        if (source?.WebhookRoute is { } route && !store.IsRoutedEvent(id, route))
             throw new ApiError("event_unavailable", 404);
         return ev;
     }
 
-    public async Task<JsonObject> SubmitAsync(BotConfig bot, ReplySource source, string id, string text, string? replyId, CancellationToken ct)
+    public async Task<JsonObject> SubmitAsync(BotConfig bot, ReplySource source, string id, string text, string? replyId, CancellationToken ct, bool agent = false)
     {
-        Authorize(bot, id);
+        var ev = Authorize(bot, id, agent ? null : source);
+        bool fromAgent = (string?)ev.Envelope["data"]?["provenance"] == "gateway_bot";
+        if (agent && !fromAgent || fromAgent && source.VerifiedSlackRoute is not null && !agent)
+            throw new ApiError("event_unavailable",404);
         if (string.IsNullOrWhiteSpace(text) || text.Contains('\0') || text.EnumerateRunes().Count() > 4000)
             throw new ApiError("invalid_text");
         if (replyId != null && !Regex.IsMatch(replyId, @"\A[A-Za-z0-9_.:-]{1,128}\z"))
             throw new ApiError("invalid_reply_id");
-        var key = replyId ?? Hash.Of(text);
-        var added = store.ReserveReply(id, source.Id, key, text);
+        var key = fromAgent ? "agent_result" : source.VerifiedSlackRoute != null ? "verified_slack_reply" : replyId ?? Hash.Of(text);
+        var added = store.ReserveReply(id, source.Id, key, text, fromAgent || source.DirectReply ? null : source.VerifiedSlackRoute, singleReply: source.DirectReply);
         if (store.ClaimReply(id, source.Id, key) is {} job) await SendAsync(job, ct);
 
         // A competing request or the background worker can own the send. Return its receipt when available.
@@ -128,7 +133,7 @@ public sealed class ReplyService(GatewayConfig config, GatewayStore store, Teleg
     public async Task SendAsync(ReplyJob job, CancellationToken ct)
     {
         var bot = config.Bots.FirstOrDefault(b => b.Id == job.Event.Bot);
-        if (bot == null || !bot.ReplySources.Any(s => s.Id == job.Source) || !EventAccess.Allows(bot, job.Event))
+        if (bot == null || !bot.EffectiveReplySources.Any(s => s.Id == job.Source) || !EventAccess.Allows(bot, job.Event))
         {
             store.FinishReply(job, "revoked", null, "policy_changed");
             return;

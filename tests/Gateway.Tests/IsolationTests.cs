@@ -27,16 +27,16 @@ public sealed class IsolationTests
     }
 
     [Fact]
-    public void HandoffOffsetOnlySeedsNewBotAndCanNeverRewindDurableProgress()
+    public void NewBotStartsAtZeroAndRestartNeverRewindsDurableProgress()
     {
         var root = Directory.CreateTempSubdirectory("tg-net-cursor-");
         try
         {
-            var bot = new BotConfig { Id="handoff", TokenEnv="TGNET_HANDOFF", InitialOffset=55 };
+            var bot = new BotConfig { Id="handoff", TokenEnv="TGNET_HANDOFF" };
             var cfg = new GatewayConfig { StateDirectory=root.FullName, Bots=[bot] };
             using (var store = new GatewayStore(cfg))
             {
-                Assert.Equal(55, store.GetOffset(bot.Id));
+                Assert.Equal(0, store.GetOffset(bot.Id));
                 store.AcceptBatch(bot, [], 60);
             }
             using var restored = new GatewayStore(cfg);
@@ -60,7 +60,7 @@ public sealed class IsolationTests
             {
                 Port = ((IPEndPoint)port.LocalEndpoint).Port,
                 StateDirectory = directory.FullName,
-                Bots = [new() { Id="example_bot", TokenEnv=env, Polling=true,
+                Bots = [new() { Id="example_bot", TokenEnv=env,
                     Options=JsonNode.Parse("""{"scopes":[{"chat_id":-12345,"topic_id":null}],"allowed_sender_ids":[1]}""")!.AsObject() }]
             };
             var trap = new OutboundTrap();

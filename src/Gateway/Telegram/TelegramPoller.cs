@@ -9,7 +9,7 @@ public sealed class TelegramPoller(GatewayConfig config, GatewayStore store, Tel
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         await listener.WaitAsync(stoppingToken);
-        await Task.WhenAll(config.Bots.Where(b => b.Polling).Select(bot => RunBotAsync(bot, stoppingToken)));
+        await Task.WhenAll(config.Bots.Select(bot => RunBotAsync(bot, stoppingToken)));
     }
 
     private async Task RunBotAsync(BotConfig bot, CancellationToken ct)

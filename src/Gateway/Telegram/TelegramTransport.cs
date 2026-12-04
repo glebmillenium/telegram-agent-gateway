@@ -127,6 +127,9 @@ public sealed class TelegramTransport(HttpClient http)
         return endpoint;
     }
 
+    public async Task VerifyConnectionAsync(BotConfig bot, CancellationToken ct) =>
+        _ = await VerifiedEndpointAsync(bot, ct);
+
     public async Task<TelegramBatch> PollAsync(BotConfig bot, long offset, Func<long, long?, long, bool> isOwnReply, CancellationToken ct)
     {
         var endpoint = await VerifiedEndpointAsync(bot, ct);
@@ -134,6 +137,32 @@ public sealed class TelegramTransport(HttpClient http)
         var result = await RequestAsync(endpoint, "getUpdates", request, 35, ct);
         if (result is not JsonArray updates) throw new TelegramRejectedException("Invalid Telegram update batch.");
         return TelegramIngress.Normalize(bot, updates, offset, isOwnReply);
+    }
+
+    internal async Task<JsonObject> SendStandingAsync(BotConfig bot, ReplySource source, long chat, int topic, string text, CancellationToken ct)
+    {
+        if (source.StandingChat != chat || source.StandingTopic != topic ||
+            string.IsNullOrWhiteSpace(text) || text.Contains('\0') || text.EnumerateRunes().Count() > 4000)
+            throw new TelegramRejectedException("Standing scope is not authorized.");
+        var endpoint = await VerifiedEndpointAsync(bot, ct);
+        var request = new JsonObject
+        {
+            ["chat_id"] = chat, ["text"] = text, ["protect_content"] = true,
+            ["link_preview_options"] = new JsonObject { ["is_disabled"] = true }
+        };
+        if (topic > 0) request["message_thread_id"] = topic;
+        var result = await RequestAsync(endpoint, "sendMessage", request, 30, ct);
+        try
+        {
+            var mid = TelegramIngress.Number(result["message_id"], 1, int.MaxValue);
+            if (TelegramIngress.Number(result["chat"]?["id"], -TelegramIngress.MaxId, -1) != chat ||
+                (topic > 0 ? TelegramIngress.Number(result["message_thread_id"], 1, int.MaxValue) != topic : result["message_thread_id"] is not null && TelegramIngress.Number(result["message_thread_id"], 1, int.MaxValue) != 1))
+                throw new TelegramUncertainException();
+            return new JsonObject { ["chat_id"] = chat, ["topic_id"] = topic > 0 ? JsonValue.Create(topic) : null, ["message_id"] = mid,
+                ["bot_reference"] = TelegramIngress.Name(bot), ["synthetic"] = false };
+        }
+        catch (Exception e) when (e is InvalidDataException or InvalidOperationException or FormatException)
+        { throw new TelegramUncertainException(); }
     }
 
     public async Task<JsonObject> SendReplyAsync(BotConfig bot, JsonObject ev, string text, CancellationToken ct)
@@ -161,7 +190,7 @@ public sealed class TelegramTransport(HttpClient http)
         {
             var mid = TelegramIngress.Number(result["message_id"], 1, int.MaxValue);
             long? returnedTopic = result["message_thread_id"] is {} returned ? TelegramIngress.Number(returned, 1, int.MaxValue) : null;
-            if (TelegramIngress.Number(result["chat"]?["id"], -TelegramIngress.MaxId, -1) != chatId || returnedTopic != topicId ||
+            if (TelegramIngress.Number(result["chat"]?["id"], -TelegramIngress.MaxId, -1) != chatId || (returnedTopic != topicId && !(topicId is null && returnedTopic == 1)) ||
                 result["reply_to_message"] is {} parent && TelegramIngress.Number(parent["message_id"], 1, int.MaxValue) != original)
                 throw new TelegramUncertainException();
             return new JsonObject { ["chat_id"] = chatId, ["topic_id"] = topicId, ["message_id"] = mid };

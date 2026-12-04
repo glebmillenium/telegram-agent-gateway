@@ -98,13 +98,87 @@ public sealed class RoutingTests
         store.Status(id)["deliveries"]!.AsArray().OfType<JsonObject>().Single(d => (string?)d["destination_id"] == route);
 
     [Fact]
+    public void FlatRoutesKeepFingerprintsOfLegacyRoutes()
+    {
+        using var dir = new TempState();
+        var legacy = Path.Combine(dir.Path, "legacy.json");
+        var flat = Path.Combine(dir.Path, "flat.json");
+        const string slack = """
+            {"id":"slack_route","type":"slack","options":{"channel":"GTEST01","app_id":"ATEST01","bot_id":"BTEST01","token_env":"TG_TEST_SLACK"}}
+            """;
+        const string webhook = """
+            {"id":"webhook_route","type":"webhook","options":{"url":"https://example.test/task","authorization_env":"TEST_AUTH","max_attempts":1,"accept_status":"200"}}
+            """;
+        const string codex = """
+            {"id":"codex_route","type":"codex","options":{"executable":"test-command","timeout_seconds":30}}
+            """;
+        string ConfigWithRoutes(string routes) => $$"""
+            {"bots":[{"id":"test","tokenEnv":"TG_TEST_TOKEN","username":"fixture_bot","scopes":[{"chat_id":-1000000000001}],"routes":[{{routes}}]}]}
+            """;
+        var legacyRoutes = string.Join(",", slack, webhook, codex);
+        var flatRoutes = string.Join(",",
+            """{"id":"slack_route","type":"slack","channel":"GTEST01","app_id":"ATEST01","bot_id":"BTEST01","token_env":"TG_TEST_SLACK"}""",
+            """{"id":"webhook_route","type":"webhook","url":"https://example.test/task","authorization_env":"TEST_AUTH","max_attempts":1,"accept_status":"200"}""",
+            """{"id":"codex_route","type":"codex","executable":"test-command","timeout_seconds":30}""");
+        File.WriteAllText(legacy, ConfigWithRoutes(legacyRoutes));
+        File.WriteAllText(flat, ConfigWithRoutes(flatRoutes));
+        var oldBot = Assert.Single(GatewayConfig.Load(legacy, false).Bots);
+        var newBot = Assert.Single(GatewayConfig.Load(flat, false).Bots);
+        Assert.Equal(oldBot.Fingerprint(), newBot.Fingerprint());
+        Assert.Equal(1, newBot.Routes[1].MaxAttempts);
+        Assert.Equal(30, newBot.Routes[2].TimeoutSeconds);
+
+        File.WriteAllText(flat, ConfigWithRoutes("""{"id":"mixed","type":"webhook","options":{},"url_env":"TEST_URL"}"""));
+        Assert.Throws<InvalidDataException>(() => GatewayConfig.Load(flat, false));
+        File.WriteAllText(flat, ConfigWithRoutes("""{"id":"typo","type":"webhook","urll_env":"TEST_URL"}"""));
+        Assert.Throws<System.Text.Json.JsonException>(() => GatewayConfig.Load(flat, false));
+    }
+
+    [Fact]
+    public void TopicBoundSlackRouteCannotReceiveOtherTopics()
+    {
+        using var dir = new TempState();
+        var slack = new RouteConfig { Id = "slack_only", Type = "slack", TopicId = 131 };
+        var other = Route("local", "codex");
+        var config = Config(dir, slack, other);
+        var bot = Assert.Single(config.Bots);
+        using var store = new GatewayStore(config);
+        var id = Accept(store, bot);
+        Assert.NotNull(store.Event(id));
+        Assert.Null(store.ClaimDelivery(bot.Id, slack.Id));
+        Assert.NotNull(store.ClaimDelivery(bot.Id, other.Id));
+    }
+
+    [Fact]
+    public void VerifiedSlackReplyWaitsForReceiptAndCannotBeReplaced()
+    {
+        using var dir = new TempState();
+        var route = Route("slack_verified", "slack");
+        var config = Config(dir, route);
+        var bot = Assert.Single(config.Bots);
+        using var store = new GatewayStore(config);
+        var id = Accept(store, bot);
+        Assert.Equal("awaiting_verified_slack_receipt", Assert.Throws<ApiError>(() =>
+            store.ReserveReply(id, "kira", "verified_slack_reply", "First", route.Id)).Message);
+        Assert.NotNull(store.ClaimDelivery(bot.Id, route.Id));
+        store.FinishDelivery(id, route.Id, "delivered",
+            new JsonObject { ["channel"] = "CZTEST", ["ts"] = "1700000000.000001" }, null);
+        Assert.True(store.ReserveReply(id, "kira", "verified_slack_reply", "First", route.Id));
+        Assert.False(store.ReserveReply(id, "kira", "verified_slack_reply", "First", route.Id));
+        Assert.Equal("reply_id_conflict", Assert.Throws<ApiError>(() =>
+            store.ReserveReply(id, "kira", "verified_slack_reply", "Changed", route.Id)).Message);
+        Assert.Equal("reply_id_conflict", Assert.Throws<ApiError>(() =>
+            store.ReserveReply(id, "kira", "another_key", "Changed", route.Id)).Message);
+    }
+
+    [Fact]
     public async Task KiraExampleRoutesAcceptedTelegramMessageOnlyToSlack()
     {
         using var dir = new TempState();
         var config = GatewayConfig.Load(ExamplePath());
         config.StateDirectory = dir.Path;
         var bot = config.Bots.Single(b => b.Id == "kira");
-        Assert.False(bot.Polling);
+        Assert.False(JsonNode.Parse(File.ReadAllText(ExamplePath()))!["bots"]!.AsArray()[0]!.AsObject().ContainsKey("polling"));
         var route = Assert.Single(bot.Routes);
         Assert.Equal("slack", route.Type);
         using var store = new GatewayStore(config);

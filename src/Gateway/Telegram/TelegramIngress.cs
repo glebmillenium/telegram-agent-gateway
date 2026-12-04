@@ -40,15 +40,15 @@ public static class TelegramIngress
 
     private static long? Topic(JsonNode? node) => node is null ? null : Number(node, 1, int.MaxValue);
 
-    private static string EventId(BotConfig bot, long chat, long? topic, long messageId) =>
+    internal static string EventId(BotConfig bot, long chat, long? topic, long messageId) =>
         FormattableString.Invariant($"bot:{Name(bot)}:tg-{chat}-{topic ?? -1}-{messageId}");
 
     public static void ValidateOptions(BotConfig bot)
     {
         foreach (var (key, value) in bot.Options)
-            if (value is null || key is not ("username" or "expected_bot_id" or "scopes" or "allowed_sender_ids" or "api_base"))
+            if (value is null || key is not ("username" or "expected_bot_id" or "scopes" or "allowed_sender_ids" or "api_base" or "min_message_id"))
                 throw new InvalidDataException("Unrecognized or empty Telegram option.");
-        if ((bot.Polling || bot.Options.ContainsKey("username")) && !Regex.IsMatch(Name(bot), @"\A[a-z][a-z0-9_]{4,31}\z"))
+        if (!Regex.IsMatch(Name(bot), @"\A[a-z][a-z0-9_]{4,31}\z"))
             throw new InvalidDataException("Invalid Telegram username.");
         if (bot.Options["expected_bot_id"] is {} identity) _ = Number(identity, 1, MaxId);
         if (bot.Options["scopes"] is {} configuredScopes)
@@ -73,29 +73,32 @@ public static class TelegramIngress
         _ = TelegramTransport.TestOrigin(bot.Options);
     }
 
-    private static bool AllowsScope(BotConfig bot, long chat, long? topic)
+    internal static bool AllowsScope(BotConfig bot, long chat, long? topic)
     {
         return Scopes(bot).OfType<JsonObject>().Any(scope =>
             Number(scope["chat_id"], -MaxId, -1) == chat &&
-            (scope["all_topics"]?.GetValue<bool>() == true || Topic(scope["topic_id"]) == topic));
+            (scope["all_topics"]?.GetValue<bool>() == true || (!scope.ContainsKey("all_topics") && !scope.ContainsKey("topic_id")) || Topic(scope["topic_id"]) == topic));
     }
 
     private static bool AllowsSender(BotConfig bot, long sender)
     {
-        return bot.Options["allowed_sender_ids"] is JsonArray senders &&
+        return bot.Options["allowed_sender_ids"] is not JsonArray senders ||
             senders.Any(node => Number(node, 1, MaxId) == sender);
     }
 
     public static bool CanReply(BotConfig bot, JsonObject eventEnvelope)
     {
         if (eventEnvelope["type"]?.GetValue<string>() != "telegram.message.created" ||
-            eventEnvelope["data"] is not JsonObject data || data["provenance"]?.GetValue<string>() != "human")
+            eventEnvelope["data"] is not JsonObject data || data["provenance"]?.GetValue<string>() is not ("human" or "gateway_bot"))
             return false;
         var chat = Number(data["chat_id"], -MaxId, -1);
         var topic = Topic(data["topic_id"]);
         var mid = Number(data["message_id"], 1, int.MaxValue);
         return eventEnvelope["eventId"]?.GetValue<string>() == EventId(bot, chat, topic, mid)
-            && AllowsScope(bot, chat, topic) && AllowsSender(bot, Number(data["sender_id"], 1, MaxId));
+                        &&
+            (data["provenance"]?.GetValue<string>() == "gateway_bot"
+                ? AllowsScope(bot, chat, topic) && data["agent_recipient"]?.GetValue<string>() == bot.Id
+                : AllowsScope(bot, chat, topic) && AllowsSender(bot, Number(data["sender_id"], 1, MaxId)));
     }
 
     // A batch is parsed completely before the caller opens the cursor transaction.
@@ -142,6 +145,7 @@ public static class TelegramIngress
         if (Encoding.UTF8.GetByteCount(message.ToJsonString(EnvelopeJson)) > 128 * 1024)
             throw new InvalidDataException("Oversized Telegram message.");
         var mid = Number(message["message_id"], 1, int.MaxValue);
+        if (bot.Options["min_message_id"] is {} minimum && mid < Number(minimum, 1, int.MaxValue)) return null;
         _ = Number(message["date"], 1, long.MaxValue - 1);
         var textKey = message.ContainsKey("text") ? "text" : "caption";
         var text = message.ContainsKey(textKey) ? message[textKey]?.GetValue<string>() : "";
