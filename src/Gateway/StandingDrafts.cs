@@ -61,7 +61,7 @@ public sealed partial class GatewayStore
         });
     }
 
-    internal void FinishStanding(BotConfig bot, StandingDraft draft, string state, JsonObject? receipt) => Write(() =>
+    internal void FinishStanding(BotConfig bot, ReplySource source, StandingDraft draft, string state, JsonObject? receipt) => Write(() =>
     {
         var count = Execute("UPDATE standing_drafts SET state=$p1,receipt=$p2 WHERE id=$p0 AND state='sending'",
             draft.Id,state,receipt?.ToJsonString());
@@ -70,6 +70,9 @@ public sealed partial class GatewayStore
         {
             var message = TelegramIngress.Number(receipt["message_id"],1,int.MaxValue);
             Execute("INSERT OR IGNORE INTO verified_outbound VALUES($p0,$p1,$p2,$p3)",bot.Id,draft.Chat,draft.Topic,message);
+            // send_agent_message already creates its own target event.
+            if (source.Id != "agent_channel")
+                RouteOutboundMentions(bot, draft.Chat, draft.Topic == 0 ? null : draft.Topic, message, null, draft.Text);
         }
         return count;
     });
@@ -126,7 +129,7 @@ internal sealed class StandingDraftService(GatewayStore store, TelegramTransport
             catch (TelegramUncertainException) { }
             catch (OperationCanceledException) { }
             if (receipt is not null) receipt["operation_id"] = draft.Id;
-            store.FinishStanding(bot,draft,state,receipt);
+            store.FinishStanding(bot,source,draft,state,receipt);
         }
         return store.FindStanding(bot,source,id) ?? throw new ApiError("draft_unavailable",404);
     }

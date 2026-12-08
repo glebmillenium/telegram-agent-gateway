@@ -161,7 +161,7 @@ public static class TelegramIngress
             throw new InvalidDataException("Invalid Telegram sender.");
         if (botOrigin || IndirectOrigins.Any(message.ContainsKey) || !AllowsSender(bot, sender)) return null;
         if (!(reply.HasValue && isOwnReply(chat, topic, reply.Value)) && !mention.IsMatch(text)) return null;
-        return new JsonObject
+        var envelope = new JsonObject
         {
             ["eventId"] = EventId(bot, chat, topic, mid),
             ["type"] = "telegram.message.created",
@@ -173,5 +173,8 @@ public static class TelegramIngress
                 ["content_is_untrusted"] = true, ["provenance"] = "human"
             }
         };
+        var attachments = TelegramAttachments.FromMessage(message);
+        if (attachments.Count > 0) envelope["data"]!["attachments"] = attachments;
+        return envelope;
     }
 }

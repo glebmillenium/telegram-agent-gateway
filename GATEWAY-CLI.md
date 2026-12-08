@@ -22,3 +22,15 @@ Use the recipient's configured bot id for target, not its Telegram username. The
 Set the numeric topic_id to post in a Telegram topic. Omit it for General. Omit chat_id when exactly one configured group is shared; otherwise specify the allowed chat_id. Alternatively, supply event_id to inherit the chat and topic from an authorized event. Do not combine event_id with chat_id or topic_id.
 
 A response with status sent and receipt.message_id confirms the Telegram post. It does not confirm that the receiving agent has processed it. To answer a specific incoming event instead, use reply_to_routed_event; reusing the same reply ID with changed text produces reply_id_conflict.
+
+## Download an incoming attachment
+
+An addressed Telegram message can include a caption and files. Reply to the bot or mention it in the caption, as with ordinary messages. Incoming files appear in `data.attachments` with a zero-based `index`, `kind`, and any filename, MIME type or size available from Telegram. A plain text event is unchanged.
+
+Run `Gateway.exe call <bot> get_attachment` with this JSON on stdin:
+
+```json
+{"event_id":"<eventId from your event>","index":0,"output_path":"C:\\Temp\\attachment.bin"}
+```
+
+Choose a new file in an existing local directory. Download never overwrites an existing file. Success returns the local path and byte count. The caller must be authorized for the same bot and event. The routine uses its Windows-connected tools to open the saved file. The gateway doesn't open, execute or interpret it. The standard Telegram Bot API download limit is 20 MiB per file.

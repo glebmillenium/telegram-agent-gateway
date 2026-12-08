@@ -188,6 +188,7 @@ public static class GatewayApp
         app.MapPost("/mcp", (HttpContext http, GatewayStore store, ReplyService replies) => Call(http, config, store, replies, true));
         app.MapPost("/local/reply", (HttpContext http, GatewayStore store, ReplyService replies) => Call(http, config, store, replies, false));
         app.MapPost("/local/reply-status", (HttpContext http, GatewayStore store, ReplyService replies) => Call(http, config, store, replies, false));
+        app.MapPost("/local/attachment", (HttpContext http, GatewayStore store, ReplyService replies) => Call(http, config, store, replies, false));
         return app;
     }
 
@@ -227,6 +228,22 @@ public static class GatewayApp
             if (!http.Request.HasJsonContentType()) throw new ApiError("expected_json", 415);
             var body = await JsonNode.ParseAsync(http.Request.Body, cancellationToken: http.RequestAborted) as JsonObject
                 ?? throw new ApiError("invalid_request");
+            if (http.Request.Path == "/local/attachment")
+            {
+                if (source.StandingChat is not null && source.WebhookRoute is null && !source.DirectReply && source.VerifiedSlackRoute is null)
+                    throw new ApiError("unsupported_tool", 403);
+                if (body.Count != 2 || body["index"] is not JsonValue v || !v.TryGetValue<int>(out var index) || index < 0)
+                    throw new ApiError("invalid_arguments");
+                var eventIdForFile = Required(body, "event_id");
+                var captured = replies.Authorize(bot, eventIdForFile, source);
+                if (source.VerifiedSlackRoute is { } slack && !store.IsRoutedEvent(eventIdForFile, slack))
+                    throw new ApiError("event_unavailable", 404);
+                if (captured.Envelope["data"]?["attachments"] is not JsonArray list || index >= list.Count ||
+                    list[index] is not JsonObject attachment) throw new ApiError("attachment_unavailable", 404);
+                var transport = http.RequestServices.GetRequiredService<TelegramTransport>();
+                var bytes = await transport.DownloadAttachmentAsync(bot, Required(attachment, "file_id"), http.RequestAborted);
+                return Results.Bytes(bytes, "application/octet-stream");
+            }
             var input = body;
             var send = http.Request.Path == "/local/reply";
             if (rpc)

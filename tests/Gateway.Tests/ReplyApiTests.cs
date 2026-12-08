@@ -21,9 +21,17 @@ public sealed class ReplyApiTests
     {
         public readonly ConcurrentQueue<JsonObject> Sends = new();
         public bool LoseReceipt { get; set; }
+        public string? Media { get; set; }
+        public string FilePath { get; set; } = "files/fixture.bin";
+        public static readonly byte[] FileBytes = [65, 0, 255, 66];
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
             Assert.Equal("https://api.telegram.org", request.RequestUri!.GetLeftPart(UriPartial.Authority));
+            if (request.Method == HttpMethod.Get)
+            {
+                Assert.Equal("/file/bot555:TEST/files/fixture.bin", request.RequestUri.AbsolutePath);
+                return new(HttpStatusCode.OK) { Content = new ByteArrayContent(FileBytes) };
+            }
             var data = await request.Content!.ReadFromJsonAsync<JsonObject>(ct);
             object result;
             switch (request.RequestUri.Segments.Last())
@@ -32,6 +40,16 @@ public sealed class ReplyApiTests
                 case "getWebhookInfo": result = new { url="" }; break;
                 case "getChat": result = new { id=-12345, type="supergroup" }; break;
                 case "getChatMember": result = new { user=new { id=555 }, status="member" }; break;
+                case "getFile":
+                    Assert.Equal("file-fixture", (string?)data!["file_id"]);
+                    result = new { file_path = FilePath, file_size = FileBytes.Length };
+                    break;
+                case "getUpdates" when Media is not null:
+                    var message = JsonNode.Parse("""{"message_id":81,"date":1700000000,"chat":{"id":-12345,"type":"supergroup"},"from":{"id":41,"is_bot":false},"message_thread_id":17,"caption":"@fixture_bot media"}""")!.AsObject();
+                    var file = new JsonObject { ["file_id"]="file-fixture", ["file_name"]="fixture.bin" };
+                    message[Media] = Media == "photo" ? new JsonArray(file) : file;
+                    result = (long)data!["offset"]! < 21 ? new JsonArray(new JsonObject { ["update_id"]=20, ["message"]=message }) : new JsonArray();
+                    break;
                 case "getUpdates":
                     result = (long)data!["offset"]! < 21 ? new[] { new { update_id=20, message=new
                     {
@@ -133,6 +151,47 @@ public sealed class ReplyApiTests
             foreach (var suffix in new[] { "_BOT","_BOT2","_REPLY","_OTHER" }) Environment.SetEnvironmentVariable(stem + suffix, null);
             temp.Delete(true);
         }
+    }
+
+    [Theory]
+    [InlineData("photo")]
+    [InlineData("document")]
+    [InlineData("voice")]
+    public async Task DownloadsMediaFromRoutedEventAndKeepsReplyInSourceTopic(string kind)
+    {
+        await using var instance = new Instance(directReply:true);
+        instance.Telegram.Media = kind;
+        await instance.StartAsync();
+        var routed = await instance.PostAsync("/mcp", Rpc("get_routed_event", new { event_id=Id }));
+        var data = routed["result"]!["structuredContent"]!["data"]!;
+        Assert.Equal("@fixture_bot media", (string?)data["text"]);
+        var attachment = Assert.Single(data["attachments"]!.AsArray());
+        Assert.Equal(kind, (string?)attachment!["kind"]);
+        using var request = new HttpRequestMessage(HttpMethod.Post, "/local/attachment");
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", Credential);
+        request.Content = JsonContent.Create(new { event_id=Id, index=0 });
+        using var response = await instance.Client.SendAsync(request);
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal(TelegramFixture.FileBytes, await response.Content.ReadAsByteArrayAsync());
+        var reply = await instance.PostAsync("/mcp", Rpc("reply_to_routed_event", new { event_id=Id, text="ok" }));
+        Assert.Equal(17, (long)Assert.Single(instance.Telegram.Sends)["message_thread_id"]!);
+    }
+
+    [Theory]
+    [InlineData("../out.bin")]
+    [InlineData("https://elsewhere.test/secret")]
+    public async Task RejectsUnsafeUpstreamFilePathWithoutExposingCredentials(string path)
+    {
+        await using var instance = new Instance(directReply:true);
+        instance.Telegram.Media = "document";
+        instance.Telegram.FilePath = path;
+        await instance.StartAsync();
+        using var request = new HttpRequestMessage(HttpMethod.Post, "/local/attachment");
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", Credential);
+        request.Content = JsonContent.Create(new { event_id=Id, index=0 });
+        using var response = await instance.Client.SendAsync(request);
+        Assert.Equal(HttpStatusCode.BadGateway, response.StatusCode);
+        Assert.Equal("attachment_download_failed", (string?)(await response.Content.ReadFromJsonAsync<JsonObject>())?["error"]);
     }
 
     [Fact]

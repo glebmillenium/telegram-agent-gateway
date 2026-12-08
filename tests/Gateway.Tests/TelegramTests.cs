@@ -40,6 +40,21 @@ public sealed class TelegramTests
     }
 
     [Fact]
+    public void PhotoWithoutCaptionCanBeAnOwnedReplyAndChoosesLargestCopy()
+    {
+        var item = Update(2);
+        var message = item["message"]!.AsObject();
+        message.Remove("text");
+        message["photo"] = JsonNode.Parse("""[{"file_id":"small","width":20,"height":10},{"file_id":"large","width":200,"height":100}]""");
+        message["reply_to_message"] = new JsonObject { ["message_id"] = 99 };
+        Assert.Empty(One(Bot(), item.DeepClone().AsObject()).Events);
+        var ev = Assert.Single(One(Bot(), item, (_, _, mid) => mid == 99).Events);
+        Assert.Equal("", (string?)ev["data"]!["text"]);
+        var attachment = Assert.Single(ev["data"]!["attachments"]!.AsArray());
+        Assert.Equal("large", (string?)attachment!["file_id"]);
+    }
+
+    [Fact]
     public void CommandOrOwnedReplyKeepsOriginalNamespaceEvenWhenInternalBotIdDiffers()
     {
         var direct = Assert.Single(One(Bot(), Update(1, "/ping@SAMPLE_bot")).Events);

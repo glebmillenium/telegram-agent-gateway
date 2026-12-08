@@ -92,6 +92,46 @@ public sealed class TelegramTransport(HttpClient http)
         }
     }
 
+    internal const int MaxAttachmentBytes = 20 * 1024 * 1024;
+
+    internal async Task<byte[]> DownloadAttachmentAsync(BotConfig bot, string fileId, CancellationToken ct)
+    {
+        if (!TelegramAttachments.IsFileId(fileId)) throw new ApiError("attachment_unavailable", 404);
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(TimeSpan.FromSeconds(30));
+        try
+        {
+            var (endpoint, _) = Credentials(bot);
+            var info = await RequestAsync(endpoint, "getFile", new JsonObject { ["file_id"] = fileId }, 10, deadline.Token);
+            if (info["file_size"] is JsonValue size && size.TryGetValue<long>(out var expected) && expected > MaxAttachmentBytes)
+                throw new ApiError("attachment_too_large", 413);
+            var path = (string?)info["file_path"];
+            if (path is null || path.Length > 1024 || path.Split('/').Any(s =>
+                    s is "." or ".." || !Regex.IsMatch(s, @"\A[A-Za-z0-9_.-]+\z")))
+                throw new InvalidDataException();
+            var fileUri = new Uri(TestOrigin(bot.Options) + "/file" + endpoint.AbsolutePath + path);
+            using var response = await http.GetAsync(fileUri, HttpCompletionOption.ResponseHeadersRead, deadline.Token);
+            response.EnsureSuccessStatusCode();
+            if (response.Content.Headers.ContentLength > MaxAttachmentBytes) throw new ApiError("attachment_too_large", 413);
+            await using var input = await response.Content.ReadAsStreamAsync(deadline.Token);
+            using var output = new MemoryStream();
+            var buffer = new byte[16384];
+            int read;
+            while ((read = await input.ReadAsync(buffer, deadline.Token)) > 0)
+            {
+                if (output.Length + read > MaxAttachmentBytes) throw new ApiError("attachment_too_large", 413);
+                output.Write(buffer, 0, read);
+            }
+            return output.ToArray();
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (Exception ex) when (ex is TelegramRejectedException or HttpRequestException or IOException or InvalidDataException or InvalidOperationException or JsonException or ArgumentException or OperationCanceledException)
+        {
+            // Do not surface exceptions containing a credential-bearing Telegram URI.
+            throw new ApiError("attachment_download_failed", 502);
+        }
+    }
+
     private static int? OptionalNumber(JsonNode? node, int minimum, int maximum) =>
         node is JsonValue number && number.TryGetValue<int>(out var value) && value >= minimum && value <= maximum ? value : null;
 

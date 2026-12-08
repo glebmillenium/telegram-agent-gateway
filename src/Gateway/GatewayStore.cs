@@ -1,5 +1,6 @@
 using Microsoft.Data.Sqlite;
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 
 namespace TelegramGateway;
 
@@ -15,6 +16,7 @@ public sealed class ApiError(string code, int status = 400) : Exception(code)
 public sealed partial class GatewayStore : IDisposable
 {
     private readonly object gate = new();
+    private readonly GatewayConfig config;
     private readonly FileStream owner;
     private readonly SqliteConnection db;
     private SqliteTransaction? transaction;
@@ -22,6 +24,7 @@ public sealed partial class GatewayStore : IDisposable
 
     public GatewayStore(GatewayConfig config)
     {
+        this.config = config;
         var directory = Directory.CreateDirectory(config.StateDirectory);
         var markerPath = Path.Combine(directory.FullName, ".gateway-format");
         var lockPath = Path.Combine(directory.FullName, ".gateway-lock");
@@ -175,23 +178,56 @@ public sealed partial class GatewayStore : IDisposable
     {
         Write(() =>
         {
-            foreach (var envelope in events)
-            {
-                var id = (string)envelope["eventId"]!;
-                var data = envelope["data"]!;
-                var added = Execute("INSERT INTO events(id,bot,policy,body,chat,topic,mid) VALUES($p0,$p1,$p2,$p3,$p4,$p5,$p6) ON CONFLICT(id) DO NOTHING",
-                    id, bot.Id, bot.Fingerprint(), envelope.ToJsonString(), (long)data["chat_id"]!, (long?)data["topic_id"], (long)data["message_id"]!);
-                if (added == 0) continue;
-                Trace(id, null, "gateway_accepted");
-                                foreach (var route in bot.Routes.Where(route =>
-                    (route.TopicId == null || route.TopicId == (long?)data["topic_id"]) &&
-                    ((string?)data["provenance"] != "gateway_bot" ? !route.AgentOnly : route.AgentOnly ||
-                     (!bot.Routes.Any(r => r.AgentOnly && r.TopicId == (long?)data["topic_id"]) && bot.EffectiveReplySources.Any(s => route.Type == "webhook" && (s.WebhookRoute == route.Id || s.DirectReply) || route.Type == "slack" && s.VerifiedSlackRoute == route.Id)))))
-                    Execute("INSERT INTO deliveries(event,bot,route) VALUES($p0,$p1,$p2)", id, bot.Id, route.Id);
-            }
+            foreach (var envelope in events) AcceptEvent(bot, envelope);
             Execute("INSERT INTO offsets VALUES($p0,$p1) ON CONFLICT(bot) DO UPDATE SET next=MAX(next,excluded.next)", bot.Id, nextOffset);
             return true;
         });
+    }
+
+    private void AcceptEvent(BotConfig bot, JsonObject envelope)
+    {
+        var id = (string)envelope["eventId"]!;
+        var data = envelope["data"]!;
+        var added = Execute("INSERT INTO events(id,bot,policy,body,chat,topic,mid) VALUES($p0,$p1,$p2,$p3,$p4,$p5,$p6) ON CONFLICT(id) DO NOTHING",
+            id, bot.Id, bot.Fingerprint(), envelope.ToJsonString(), (long)data["chat_id"]!, (long?)data["topic_id"], (long)data["message_id"]!);
+        if (added == 0) return;
+        Trace(id, null, "gateway_accepted");
+        foreach (var route in bot.Routes.Where(route =>
+            (route.TopicId == null || route.TopicId == (long?)data["topic_id"]) &&
+            ((string?)data["provenance"] != "gateway_bot" ? !route.AgentOnly : route.AgentOnly ||
+             (!bot.Routes.Any(r => r.AgentOnly && r.TopicId == (long?)data["topic_id"]) && bot.EffectiveReplySources.Any(s => route.Type == "webhook" && (s.WebhookRoute == route.Id || s.DirectReply) || route.Type == "slack" && s.VerifiedSlackRoute == route.Id)))))
+            Execute("INSERT INTO deliveries(event,bot,route) VALUES($p0,$p1,$p2)", id, bot.Id, route.Id);
+    }
+
+    private static readonly Regex OutboundMention = new(
+        @"(?<![\w.!#$%&'*+/=?^{}|~@-])(?:/[A-Za-z0-9_]{1,32})?@(?<name>[A-Za-z][A-Za-z0-9_]{4,31})(?![\w@-]|\.\w)",
+        RegexOptions.CultureInvariant, TimeSpan.FromSeconds(1));
+
+    // Called inside the same transaction that records the confirmed Telegram send.
+    private void RouteOutboundMentions(BotConfig sender, long chat, long? topic, long mid, long? replyTo, string text)
+    {
+        if (sender.Options["expected_bot_id"] is not JsonValue idNode ||
+            !long.TryParse(idNode.ToJsonString(), out var senderId) || senderId <= 0 ||
+            !TelegramIngress.AllowsScope(sender, chat, topic))
+            return;
+        var names = OutboundMention.Matches(text).Select(m => m.Groups["name"].Value)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        foreach (var target in config.Bots.Where(b => b.Id != sender.Id &&
+                     names.Contains(TelegramIngress.Name(b)) && TelegramIngress.AllowsScope(b, chat, topic)))
+        {
+            var id = TelegramIngress.EventId(target, chat, topic, mid);
+            AcceptEvent(target, new JsonObject
+            {
+                ["eventId"] = id, ["type"] = "telegram.message.created", ["data"] = new JsonObject
+                {
+                    ["chat_id"] = chat, ["topic_id"] = topic, ["message_id"] = mid,
+                    ["reply_to_message_id"] = replyTo, ["text"] = text, ["sender_id"] = senderId,
+                    ["sender_bot"] = TelegramIngress.Name(sender), ["agent_sender"] = sender.Id,
+                    ["agent_recipient"] = target.Id, ["task_id"] = id, ["chain_depth"] = 1,
+                    ["content_is_untrusted"] = true, ["provenance"] = "gateway_bot"
+                }
+            });
+        }
     }
 
     public bool IsOwnReply(string botId, long chat, long? topic, long messageId)
@@ -341,11 +377,17 @@ public sealed partial class GatewayStore : IDisposable
     public void FinishReply(ReplyJob job, string state, JsonObject? receipt, string? error, int delay = 0) =>
         Write(() =>
         {
-            Execute("""
+            var finished = Execute("""
                 UPDATE replies SET state=$p3, receipt=$p4, error=$p5, sent_mid=$p6,due=unixepoch('subsec')+$p7
                 WHERE event=$p0 AND source=$p1 AND key=$p2 AND state='sending'
                 """, job.EventId, job.Source, job.Key, state, receipt?.ToJsonString(), error, (long?)receipt?["message_id"], delay);
             Trace(job.EventId, job.Source, state == "sent" ? "telegram_confirmed" : "telegram_" + state, error);
+            // An answer to a relayed mention is already the end of that exchange.
+            if (finished == 1 && state == "sent" && receipt?["message_id"] is { } sent &&
+                job.Event.Envelope["data"] is JsonObject data && (string?)data["provenance"] == "human" &&
+                config.Bots.FirstOrDefault(b => b.Id == job.Event.Bot) is { } sender)
+                RouteOutboundMentions(sender, (long)data["chat_id"]!, (long?)data["topic_id"],
+                    (long)sent, (long?)data["message_id"], job.Text);
             return true;
         });
 
