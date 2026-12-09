@@ -52,8 +52,7 @@ public sealed partial class GatewayStore
             if (draft.State != "pending") return null;
             if (draft.Expiry <= DateTimeOffset.UtcNow.ToUnixTimeSeconds())
                 throw new ApiError("draft_expired",409);
-            if (Scalar("SELECT 1 FROM standing_drafts WHERE bot=$p0 AND state IN ('sending','unknown') LIMIT 1",bot.Id) != null)
-                throw new ApiError("previous_send_unresolved",409);
+            // Delivery uncertainty belongs to this draft, not to other requests from the bot.
             if ((long)Scalar("SELECT COUNT(*) FROM standing_drafts WHERE bot=$p0 AND started>unixepoch()-60",bot.Id)! >= 10)
                 throw new ApiError("send_rate_limited",429);
             return Execute("UPDATE standing_drafts SET state='sending',started=unixepoch() WHERE id=$p0 AND state='pending'",id) == 1

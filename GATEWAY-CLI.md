@@ -21,7 +21,7 @@ Use the recipient's configured bot id for target, not its Telegram username. The
 
 Set the numeric topic_id to post in a Telegram topic. Omit it for General. Omit chat_id when exactly one configured group is shared; otherwise specify the allowed chat_id. Alternatively, supply event_id to inherit the chat and topic from an authorized event. Do not combine event_id with chat_id or topic_id.
 
-A response with status sent and receipt.message_id confirms the Telegram post. It does not confirm that the receiving agent has processed it. To answer a specific incoming event instead, use reply_to_routed_event; reusing the same reply ID with changed text produces reply_id_conflict.
+An uncertain send is not replayed for the same request ID, but it does not block a different request ID. A response with status sent and receipt.message_id confirms the Telegram post. It does not confirm that the receiving agent has processed it. To answer a specific incoming event instead, use reply_to_routed_event; reusing the same reply ID with changed text produces reply_id_conflict.
 
 ## Download an incoming attachment
 

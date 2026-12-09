@@ -339,7 +339,7 @@ public sealed class ReplyApiTests
     }
 
     [Fact]
-    public async Task StandingUncertainSendIsNotReplayedAndBlocksNewDraftOnRestart()
+    public async Task StandingUncertainSendIsNotReplayedAndAllowsNewDraftOnRestart()
     {
         await using var instance = new Instance(standing:true);
         await instance.StartAsync();
@@ -352,10 +352,15 @@ public sealed class ReplyApiTests
         await instance.StartAsync();
         var replay = (await instance.PostAsync("/mcp",send))["result"]!["structuredContent"]!;
         Assert.Equal("unknown",(string?)replay["status"]);
+        instance.Telegram.LoseReceipt = false;
         var newer = (await instance.PostAsync("/mcp",Rpc("create_draft",new { chat_id=-12345,topic_id=17,text="next" })))["result"]!["structuredContent"]!;
-        var blocked = await instance.PostAsync("/mcp",Rpc("send_draft",new { draft_id=(string)newer["draft_id"]! }));
-        Assert.Equal("previous_send_unresolved",(string?)blocked["result"]?["structuredContent"]?["error"]);
-        Assert.Single(instance.Telegram.Sends);
+        var sendNew = Rpc("send_draft",new { draft_id=(string)newer["draft_id"]! });
+        var sent = (await instance.PostAsync("/mcp",sendNew))["result"]!["structuredContent"]!;
+        Assert.Equal("sent",(string?)sent["status"]);
+        Assert.NotNull(sent["receipt"]?["message_id"]);
+        var repeatNew = (await instance.PostAsync("/mcp",sendNew))["result"]!["structuredContent"]!;
+        Assert.True(JsonNode.DeepEquals(sent["receipt"],repeatNew["receipt"]));
+        Assert.Equal(2,instance.Telegram.Sends.Count);
     }
 
     private static JsonObject Rpc(string name, object arguments)
