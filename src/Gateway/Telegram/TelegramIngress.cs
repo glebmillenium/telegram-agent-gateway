@@ -59,6 +59,9 @@ public static class TelegramIngress
             ? FormattableString.Invariant($"{EventId(bot, chat, topic, messageId)}-u{id}")
             : EventId(bot, chat, topic, messageId);
 
+    internal static string ReactionEventId(BotConfig bot, long chat, long? topic, long messageId, string fingerprint) =>
+        FormattableString.Invariant($"{EventId(bot, chat, topic, messageId)}-r{fingerprint}");
+
     public static void ValidateOptions(BotConfig bot)
     {
         foreach (var (key, value) in bot.Options)
@@ -104,14 +107,20 @@ public static class TelegramIngress
         if (eventType != "telegram.message.created" && revision is null) return false;
         // Transport authorization is based on the addressed bot's scoped stored event,
         // never on whether Telegram describes the sender as a human or as a bot.
-        return (string?)eventEnvelope["eventId"] == UpdateEventId(bot, chat, topic, mid, revision) &&
+        var fingerprint = (string?)data["telegram_reaction_fingerprint"];
+        var expectedId = eventType is "telegram.message.reaction" or "telegram.message.reaction_count" &&
+            fingerprint is { Length: 32 } && fingerprint.All(char.IsAsciiHexDigitLower)
+            ? ReactionEventId(bot, chat, topic, mid, fingerprint)
+            : UpdateEventId(bot, chat, topic, mid, revision);
+        return (string?)eventEnvelope["eventId"] == expectedId &&
             AllowsScope(bot, chat, topic) &&
             (data["agent_recipient"] is null || (string?)data["agent_recipient"] == bot.Id);
     }
 
     // A batch is parsed completely before the caller opens the cursor transaction.
     public static TelegramBatch Normalize(BotConfig bot, JsonArray updates, long offset,
-        Func<long, long?, long, bool> isOwnReply, Func<long, long, (bool Found, long? Topic)>? lookupMessage = null)
+        Func<long, long?, long, bool> isOwnReply, Func<long, long, (bool Found, long? Topic)>? lookupMessage = null,
+        Func<long, long, (bool Found, long? Topic)>? lookupReactionMessage = null)
     {
         if (offset < 0 || updates.Count > 100) throw new InvalidDataException("Invalid Telegram batch.");
         var seen = new HashSet<long>();
@@ -120,6 +129,11 @@ public static class TelegramIngress
         var acceptedTopics = new Dictionary<(long Chat, long Message), long?>();
         (bool Found, long? Topic) Lookup(long chat, long mid) =>
             acceptedTopics.TryGetValue((chat, mid), out var topic) ? (true, topic) : lookupMessage?.Invoke(chat, mid) ?? (false, null);
+        (bool Found, long? Topic) LookupReaction(long chat, long mid)
+        {
+            var known = Lookup(chat, mid);
+            return known.Found ? known : lookupReactionMessage?.Invoke(chat, mid) ?? known;
+        }
 
         var nextOffset = offset;
         var name = Name(bot);
@@ -147,7 +161,7 @@ public static class TelegramIngress
                 if (kinds.Length != 1 || update.Count != 2 || kinds[0].Value is not JsonObject payload)
                     throw new InvalidDataException("Ambiguous Telegram message.");
                 ev = kind is "message_reaction" or "message_reaction_count"
-                    ? ReadReaction(bot, payload, kind, updateId, Lookup, isOwnReply)
+                    ? ReadReaction(bot, payload, kind, updateId, LookupReaction, isOwnReply)
                     : ReadMessage(bot, payload, kind, updateId, mention, isOwnReply, Lookup);
             }
             catch (Exception failure) when (failure is InvalidDataException or InvalidOperationException or
@@ -236,6 +250,9 @@ public static class TelegramIngress
         var parent = lookup(chat, mid);
         if (!parent.Found && !isOwnReply(chat, null, mid)) return null;
         if (!AllowsScope(bot, chat, parent.Topic)) return null;
+        // Telegram does not normally emit individual bot-set reactions. Suppress them if exposed by a fixture or future API.
+        if ((bool?)reaction["user"]?["is_bot"] == true) return null;
+        var date = OptionalId(reaction["date"], 1, long.MaxValue - 1);
         var senderChat = OptionalId(reaction["actor_chat"]?["id"], -MaxId, -1);
         var sender = senderChat ?? OptionalId(reaction["user"]?["id"], 1, MaxId);
         var aggregate = kind == "message_reaction_count";
@@ -243,6 +260,7 @@ public static class TelegramIngress
             aggregate ? "telegram.message.reaction_count" : "telegram.message.reaction", "telegram");
         var data = envelope["data"]!;
         data["telegram_update_kind"] = kind;
+        if (date.HasValue) data["telegram_reaction_date"] = date;
         if (senderChat is not null) data["sender_chat_id"] = senderChat;
         foreach (var key in aggregate ? new[] { "reactions" } : new[] { "old_reaction", "new_reaction" })
             if (reaction[key] is JsonArray values) data[key] = values.DeepClone();

@@ -21,7 +21,7 @@ public sealed class TelegramRejectedException(string message, int? code = null, 
 
 public sealed class TelegramUncertainException() : Exception("Telegram send outcome is unknown.");
 
-public sealed class TelegramTransport(HttpClient http)
+public sealed partial class TelegramTransport(HttpClient http)
 {
     private const int MaxResponseBytes = 2 * 1024 * 1024;
     private readonly ConcurrentDictionary<string, string> verified = new(StringComparer.Ordinal);
@@ -52,13 +52,19 @@ public sealed class TelegramTransport(HttpClient http)
         return "https://api.telegram.org";
     }
 
-    private async Task<JsonNode> RequestAsync(Uri endpoint, string method, JsonObject payload, int seconds, CancellationToken ct)
+    private Task<JsonNode> RequestAsync(Uri endpoint, string method, JsonObject payload, int seconds, CancellationToken ct) =>
+        RequestAsync(endpoint,method,JsonContent.Create(payload),seconds,ct,
+            method is "sendMessage" or "setMessageReaction",payload["reply_parameters"] is not null);
+
+    private async Task<JsonNode> RequestAsync(Uri endpoint, string method, HttpContent content, int seconds, CancellationToken ct,
+        bool mutatesTelegram, bool hasReply)
     {
+        using var ownedContent = content;
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
         deadline.CancelAfter(TimeSpan.FromSeconds(seconds));
         try
         {
-            using var req = new HttpRequestMessage(HttpMethod.Post, new Uri(endpoint, method)) { Content = JsonContent.Create(payload) };
+            using var req = new HttpRequestMessage(HttpMethod.Post, new Uri(endpoint, method)) { Content = ownedContent };
             using var res = await http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, deadline.Token);
             if (res.Content.Headers.ContentLength > MaxResponseBytes) throw new InvalidDataException();
             using var bytes = new MemoryStream();
@@ -77,12 +83,12 @@ public sealed class TelegramTransport(HttpClient http)
             {
                 var code = OptionalNumber(body["error_code"], 400, 599);
                 var retry = OptionalNumber((body["parameters"] as JsonObject)?["retry_after"], 1, 86400);
-                if (method == "sendMessage" && (code is null or >= 500 || (int)res.StatusCode >= 500))
+                if (mutatesTelegram && (code is null or >= 500 || (int)res.StatusCode >= 500))
                     throw new TelegramUncertainException();
-                string? reason = method == "sendMessage" && code == 400 && payload["reply_parameters"] is not null &&
+                string? reason = mutatesTelegram && code == 400 && hasReply &&
                     body["description"] is JsonValue desc && desc.TryGetValue<string>(out var description) &&
                     MissingReplyParent(description) ? "telegram_reply_parent_missing" : null;
-                bool safeReadRetry = method != "sendMessage" && ((int)res.StatusCode >= 500 || code is >= 500);
+                bool safeReadRetry = !mutatesTelegram && ((int)res.StatusCode >= 500 || code is >= 500);
                 throw new TelegramRejectedException("Telegram explicitly rejected the request.", code, retry,
                     reason ?? (safeReadRetry ? "telegram_preflight_unavailable" : null), safeReadRetry);
             }
@@ -95,7 +101,7 @@ public sealed class TelegramTransport(HttpClient http)
         catch (Exception e) when (e is HttpRequestException or IOException or InvalidDataException or JsonException or InvalidOperationException or OperationCanceledException)
         {
             // HttpClient exceptions can contain the token-bearing request URI.
-            if (method == "sendMessage")
+            if (mutatesTelegram)
             {
                 // DNS failure is known to occur before connecting; all ambiguous POST failures remain unknown.
                 if (e is HttpRequestException { HttpRequestError: HttpRequestError.NameResolutionError })
@@ -194,7 +200,8 @@ public sealed class TelegramTransport(HttpClient http)
         _ = await VerifiedEndpointAsync(bot, ct);
 
     public async Task<TelegramBatch> PollAsync(BotConfig bot, long offset, Func<long, long?, long, bool> isOwnReply, CancellationToken ct,
-        Func<long, long, (bool Found, long? Topic)>? lookupMessage = null)
+        Func<long, long, (bool Found, long? Topic)>? lookupMessage = null,
+        Func<long, long, (bool Found, long? Topic)>? lookupReactionMessage = null)
     {
         var endpoint = await VerifiedEndpointAsync(bot, ct);
         var request = new JsonObject
@@ -205,7 +212,7 @@ public sealed class TelegramTransport(HttpClient http)
         };
         var result = await RequestAsync(endpoint, "getUpdates", request, 35, ct);
         if (result is not JsonArray updates) throw new TelegramRejectedException("Invalid Telegram update batch.");
-        return TelegramIngress.Normalize(bot, updates, offset, isOwnReply, lookupMessage);
+        return TelegramIngress.Normalize(bot, updates, offset, isOwnReply, lookupMessage, lookupReactionMessage);
     }
 
     internal async Task<JsonObject> SendStandingAsync(BotConfig bot, ReplySource source, long chat, int topic, string text, CancellationToken ct)

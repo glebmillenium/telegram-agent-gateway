@@ -5,12 +5,14 @@ namespace TelegramGateway;
 
 public sealed partial class GatewayStore
 {
-    internal JsonArray AgentInbox(BotConfig bot) {
+    internal const int AgentInboxLimit = 2000;
+
+    internal JsonArray AgentInbox(BotConfig bot, int limit) {
         lock (gate) {
             var rows = Rows("""
                 SELECT id,body FROM events WHERE bot=$p0 AND policy=$p1
-                ORDER BY rowid DESC LIMIT 20
-                """,bot.Id,bot.Fingerprint());
+                ORDER BY rowid DESC LIMIT $p2
+                """,bot.Id,bot.Fingerprint(),limit);
             var result = new JsonArray();
             foreach (var row in rows.OfType<JsonObject>()) {
                 string id=(string)row["id"]!;
@@ -67,8 +69,12 @@ internal sealed class AgentChannel(GatewayConfig config, GatewayStore store, Sta
     internal async Task<JsonObject> CallAsync(BotConfig bot, ReplySource source, string tool, JsonObject args, CancellationToken ct)
     {
         if (tool=="get_agent_inbox") {
-            if(args.Count!=0) throw new ApiError("invalid_arguments");
-            return new JsonObject{["items"]=store.AgentInbox(bot)};
+            var limit = GatewayStore.AgentInboxLimit;
+            if (args.Count > 1 || (args.Count == 1 &&
+                (args["limit"] is not JsonValue value || !value.TryGetValue<int>(out limit) ||
+                 limit is < 1 or > GatewayStore.AgentInboxLimit)))
+                throw new ApiError("invalid_arguments");
+            return new JsonObject { ["items"] = store.AgentInbox(bot, limit) };
         }
         if (tool=="get_agent_event_status") {
             var id=String(args,"event_id");

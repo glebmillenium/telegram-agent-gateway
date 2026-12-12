@@ -170,9 +170,11 @@ public static class GatewayApp
         builder.Services.AddSingleton<ReplyService>();
         builder.Services.AddSingleton<StandingDraftService>();
         builder.Services.AddSingleton<AgentChannel>();
+        builder.Services.AddSingleton<DocumentUploads>();
         builder.Services.AddHostedService<TelegramPoller>();
         builder.Services.AddHostedService<RouteWorker>();
         builder.Services.AddHostedService<ReplyWorker>();
+        builder.Services.AddHostedService<DeliveryReactionWorker>();
         configure?.Invoke(builder.Services);
         var app = builder.Build();
         app.Lifetime.ApplicationStarted.Register(app.Services.GetRequiredService<GatewayListener>().Open);
@@ -189,6 +191,8 @@ public static class GatewayApp
         app.MapPost("/local/reply", (HttpContext http, GatewayStore store, ReplyService replies) => Call(http, config, store, replies, false));
         app.MapPost("/local/reply-status", (HttpContext http, GatewayStore store, ReplyService replies) => Call(http, config, store, replies, false));
         app.MapPost("/local/attachment", (HttpContext http, GatewayStore store, ReplyService replies) => Call(http, config, store, replies, false));
+        app.MapPost("/local/document", (HttpContext http, DocumentUploads documents) => CallDocument(http, config, documents, true));
+        app.MapPost("/local/document-status", (HttpContext http, DocumentUploads documents) => CallDocument(http, config, documents, false));
         return app;
     }
 
@@ -206,6 +210,24 @@ public static class GatewayApp
             return (bot, source);
         }
         throw new ApiError("unauthorized", 401);
+    }
+
+    private static async Task<IResult> CallDocument(HttpContext http, GatewayConfig config, DocumentUploads documents, bool send)
+    {
+        try
+        {
+            var (bot, source) = Identify(http, config);
+            var stopping = http.RequestServices.GetRequiredService<IHostApplicationLifetime>().ApplicationStopping;
+            var result = send ? await documents.SendAsync(http,bot,source,stopping) : await documents.StatusAsync(http,bot,source);
+            return Results.Json(result);
+        }
+        catch (ApiError e) { return Results.Json(new { error=e.Message }, statusCode:e.Status); }
+        catch (Microsoft.AspNetCore.Http.BadHttpRequestException e)
+        {
+            return Results.Json(new { error=e.StatusCode == 413 ? "document_too_large" : "invalid_document_request" }, statusCode:e.StatusCode);
+        }
+        catch (Exception e) when (e is JsonException or InvalidDataException or InvalidOperationException or ArgumentException or FormatException)
+        { return Results.Json(new { error="invalid_document_request" }, statusCode:400); }
     }
 
     private static IResult Rpc(JsonNode? id, JsonObject content, bool error = false) => Results.Json(new

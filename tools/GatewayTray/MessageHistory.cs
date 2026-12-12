@@ -20,8 +20,19 @@ internal static class MessageHistory
             DataSource = path, Mode = SqliteOpenMode.ReadOnly, Pooling = false, DefaultTimeout = 2
         }.ToString());
         db.Open();
+        using var schema = db.CreateCommand();
+        schema.CommandText = "SELECT 1 FROM sqlite_master WHERE type='table' AND name='document_sends'";
+        var documentRows = schema.ExecuteScalar() is null ? "" : """
+                UNION ALL
+                SELECT d.started,'out',d.bot,d.bot,'Telegram',d.chat,d.topic,d.sent_mid,d.parent,d.caption,
+                    d.state||coalesce(' ('||d.error||')',''),
+                    CASE WHEN d.state='failed' THEN 'error' WHEN d.state='unknown' THEN 'unknown' ELSE '' END,
+                    1,d.filename||' / '||d.bytes||' B','telegram.document',json_array(d.bot,d.source,d.request)
+                FROM document_sends d
+                WHERE d.started >= $cut AND ($bot='' OR d.bot=$bot) AND ($dir='' OR $dir='out')
+            """;
         using var cmd = db.CreateCommand();
-        cmd.CommandText = """
+        cmd.CommandText = $$"""
             WITH received AS (
                 SELECT event,MIN(at) AS at FROM trace
                 WHERE phase='gateway_accepted' AND at >= $cut
@@ -83,6 +94,7 @@ internal static class MessageHistory
                          WHEN d.state='unknown' THEN 'unknown' ELSE '' END,NULL,'','',d.id
                 FROM standing_drafts d
                 WHERE d.started >= $cut AND ($bot='' OR d.bot=$bot) AND ($dir='' OR $dir='out')
+                {{documentRows}}
             )
             SELECT at,direction,bot,origin,destination,chat,topic,message_id,reply_to_id,body,state,attachments,attention,attempts,kind
             FROM history WHERE $errors=0 OR attention<>''

@@ -31,6 +31,22 @@ The configured group and topic, not the sender type, control delivery. Besides n
 
 If Telegram rejects the reply because the original message no longer exists, the failed reply retains its text and error in History. It isn't reposted as a standalone message and doesn't block later messages. Known pre-send errors and explicit throttling support retries; a send with an uncertain outcome isn't repeated automatically.
 
+## Send a Telegram document
+
+Send one local file as a Telegram document (1 byte to 50 MiB, caption up to 1024 Unicode characters). The caller opens the explicit local file. Only bytes and the basename go to the gateway; it never opens a path supplied in a request.
+
+```powershell
+'{"request_id":"file-001","event_id":"bot:example_bot:tg--12345-17-81","caption":"Report","input_path":"D:/Reports/report.pdf"}' |
+  .\publish\Gateway.exe call kira send_document
+'{"request_id":"file-001"}' | .\publish\Gateway.exe call kira get_document_status
+```
+
+With `event_id`, the file is a reply to that exact authorized message in its original topic. Alternatively, pass `chat_id` and optional `topic_id` instead of `event_id`; the caller must be authorized for that existing configured destination. An absent parent is a failure, never an unthreaded resend. The local bearer-auth API uses `POST /local/document` with a `multipart/form-data` body, file part `document`, and the same fields except `input_path`. `POST /local/document-status` accepts JSON `{"request_id":"file-001"}`.
+
+A repeated request ID with the same bytes and fields reuses its stored status or receipt without a second file send. Reusing the ID with different bytes, file name, caption or destination returns a conflict. An ambiguous attempt is marked `unknown`; check the stored status before arranging a replacement. The history shows the file name, size, destination and delivery state, not file contents.
+
+The agent inbox returns the latest 2,000 addressed events by default. A direct MCP/RPC caller may supply an integer `limit` from 1 to 2000; the CLI inbox still takes no stdin.
+
 ## Download an incoming attachment
 
 An addressed Telegram message can include a caption and files. Reply to the bot or mention it in the caption, as with ordinary messages. Incoming files appear in `data.attachments` with a zero-based `index`, `kind`, and any filename, MIME type or size available from Telegram. A plain text event is unchanged.

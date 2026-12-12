@@ -81,11 +81,20 @@ public sealed partial class GatewayStore : IDisposable
                       digest TEXT NOT NULL, state TEXT NOT NULL, expiry INTEGER NOT NULL, started INTEGER, receipt TEXT,
                       UNIQUE(bot,source,policy,digest));
                     CREATE INDEX IF NOT EXISTS standing_drafts_by_bot ON standing_drafts(bot,state,started);
+                    CREATE TABLE IF NOT EXISTS document_sends(
+                        bot TEXT NOT NULL, source TEXT NOT NULL, request TEXT NOT NULL, digest TEXT NOT NULL,
+                        chat INTEGER NOT NULL, topic INTEGER, parent INTEGER, event TEXT, filename TEXT NOT NULL,
+                        bytes INTEGER NOT NULL, caption TEXT NOT NULL, state TEXT NOT NULL,
+                        started INTEGER NOT NULL DEFAULT(unixepoch()), receipt TEXT, error TEXT, sent_mid INTEGER,
+                        PRIMARY KEY(bot,source,request));
+                    CREATE INDEX IF NOT EXISTS document_sends_by_time ON document_sends(started);
                     """);
+                InitializeDeliveryReactions();
                 // An interrupted remote write may already have succeeded. Never replay it automatically.
                 Write(() =>
                 {
                     Execute("UPDATE standing_drafts SET state='unknown' WHERE state='sending'");
+                    Execute("UPDATE document_sends SET state='unknown',error='interrupted' WHERE state='sending'");
                     Execute("CREATE TEMP TABLE active_policy(bot TEXT PRIMARY KEY,policy TEXT NOT NULL)");
                     foreach (var bot in config.Bots)
                     {
@@ -178,7 +187,8 @@ public sealed partial class GatewayStore : IDisposable
     {
         Write(() =>
         {
-            foreach (var envelope in events) AcceptEvent(bot, envelope);
+            foreach (var envelope in events)
+                if (!TryRouteTelegramReaction(bot, envelope)) AcceptEvent(bot, envelope);
             Execute("INSERT INTO offsets VALUES($p0,$p1) ON CONFLICT(bot) DO UPDATE SET next=MAX(next,excluded.next)", bot.Id, nextOffset);
             return true;
         });
@@ -508,6 +518,7 @@ public sealed partial class GatewayStore : IDisposable
                 ["eventId"]=id, ["event_id"]=id, ["deliveries"]=routes, ["replies"]=replies, ["trace"]=trace,
                 ["callbacks"]=Rows("SELECT route AS destination_id,state,attempts FROM callbacks WHERE event=$p0", id),
                 ["state"]=state,
+                ["delivery_reaction"]=DeliveryReactionStatus(id),
                 ["channel"]=slack?["channel"]?.DeepClone(), ["slack_ts"]=slack?["ts"]?.DeepClone(),
                 ["telegram_receipt"]=sent?["receipt"]?.DeepClone()
             };

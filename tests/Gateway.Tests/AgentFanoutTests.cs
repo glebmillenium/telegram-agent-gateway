@@ -86,6 +86,23 @@ public sealed class AgentFanoutTests
         Assert.Equal(4, fixture.Transport.Sends.Count);
     }
 
+    [Fact]
+    public async Task InboxReturnsLatestTwoThousandAddressedEventsAndSupportsSmallerLimit()
+    {
+        await using var fixture = new Fixture();
+        await fixture.StartAsync();
+        fixture.SeedInbox(2001);
+        var all = Data(await fixture.Call("sender", "get_agent_inbox", new { }))["items"]!.AsArray();
+        Assert.Equal(2000, all.Count);
+        Assert.Equal(2001L, (long)all[0]!["event"]!["data"]!["message_id"]!);
+        Assert.Equal(2L, (long)all[^1]!["event"]!["data"]!["message_id"]!);
+        var recent = Data(await fixture.Call("sender", "get_agent_inbox", new { limit = 3 }))["items"]!.AsArray();
+        Assert.Equal(3, recent.Count);
+        Assert.Empty(Data(await fixture.Call("alpha", "get_agent_inbox", new { }))["items"]!.AsArray());
+        var invalid = await fixture.Call("sender", "get_agent_inbox", new { limit = 2001 });
+        Assert.True((bool)invalid["isError"]!);
+    }
+
     private static JsonNode Data(JsonNode response) => response["structuredContent"]!;
 
     private sealed class Fixture : IAsyncDisposable
@@ -127,6 +144,22 @@ public sealed class AgentFanoutTests
             app = GatewayApp.Build(cfg, services => services.AddSingleton(_ => new HttpClient(Transport, disposeHandler:false)));
             client.BaseAddress = new Uri(cfg.ApiBase);
             await app.StartAsync();
+        }
+
+        public void SeedInbox(int count)
+        {
+            var bot = app!.Services.GetRequiredService<GatewayConfig>().Bots.Single(x => x.Id == "sender");
+            var entries = Enumerable.Range(1, count).Select(i => new JsonObject
+            {
+                ["eventId"] = $"bot:sender_bot:tg-{Group}-{Topic}-{i}",
+                ["type"] = "telegram.message.created",
+                ["data"] = new JsonObject
+                {
+                    ["chat_id"] = Group, ["topic_id"] = (long)Topic, ["message_id"] = (long)i,
+                    ["provenance"] = "human", ["sender_id"] = 42L, ["text"] = "Fixture"
+                }
+            }).ToArray();
+            app.Services.GetRequiredService<GatewayStore>().AcceptBatch(bot, entries, 0);
         }
 
         public async Task<JsonNode> Call(string bot, string tool, object args)

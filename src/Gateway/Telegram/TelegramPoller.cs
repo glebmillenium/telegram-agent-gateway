@@ -23,7 +23,8 @@ public sealed class TelegramPoller(GatewayConfig config, GatewayStore store, Tel
                 var offset = store.GetOffset(bot.Id);
                 var batch = await telegram.PollAsync(bot, offset,
                     (chat, topic, mid) => store.IsOwnReply(bot.Id, chat, topic, mid), ct,
-                    (chat, mid) => store.LookupTelegramMessage(bot.Id, chat, mid));
+                    (chat, mid) => store.LookupTelegramMessage(bot.Id, chat, mid),
+                    store.LookupReactionParent);
                 if (batch.NextOffset != offset)
                 {
                     store.AcceptBatch(bot, batch.Events, batch.NextOffset);
