@@ -109,8 +109,6 @@ public sealed class ReplyService(GatewayConfig config, GatewayStore store, Teleg
     {
         var ev = Authorize(bot, id, agent ? null : source);
         bool fromAgent = (string?)ev.Envelope["data"]?["provenance"] == "gateway_bot";
-        if ((string?)ev.Envelope["data"]?["agent_message_kind"] == "result")
-            throw new ApiError("agent_result_read_only", 409);
         if (agent && !fromAgent || fromAgent && source.VerifiedSlackRoute is not null && !agent)
             throw new ApiError("event_unavailable",404);
         if (string.IsNullOrWhiteSpace(text) || text.Contains('\0') || text.EnumerateRunes().Count() > 4000)

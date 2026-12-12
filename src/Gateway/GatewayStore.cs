@@ -230,8 +230,7 @@ public sealed partial class GatewayStore : IDisposable
         }
     }
 
-    // A direct agent request returns one terminal notification to its verified initiator.
-    // Result text cannot add recipients or start another reply chain.
+    // A bot reply is delivered once to the other participant within the same conversation.
     private void RouteAgentResult(BotConfig sender, ReplyJob job, JsonObject request, long mid)
     {
         if (config.Bots.FirstOrDefault(b => b.Id == (string?)request["agent_sender"]) is not { } target ||
@@ -256,7 +255,8 @@ public sealed partial class GatewayStore : IDisposable
                 ["agent_sender"] = sender.Id, ["agent_recipient"] = target.Id,
                 ["task_id"] = (string?)request["task_id"] ?? job.EventId,
                 ["request_event_id"] = job.EventId, ["agent_message_kind"] = "result",
-                ["chain_depth"] = 2, ["content_is_untrusted"] = true, ["provenance"] = "gateway_bot"
+                ["chain_depth"] = ((long?)request["chain_depth"] ?? 1L) + 1L,
+                ["content_is_untrusted"] = true, ["provenance"] = "gateway_bot"
             }
         });
     }
@@ -420,8 +420,7 @@ public sealed partial class GatewayStore : IDisposable
                 if ((string?)data["provenance"] == "human")
                     RouteOutboundMentions(sender, (long)data["chat_id"]!, (long?)data["topic_id"],
                         (long)sent, (long?)data["message_id"], job.Text);
-                else if (job.Key == "agent_result" && (string?)data["provenance"] == "gateway_bot" &&
-                         (string?)data["agent_message_kind"] == "request")
+                else if (job.Key == "agent_result" && (string?)data["provenance"] == "gateway_bot")
                     RouteAgentResult(sender, job, data, (long)sent);
             }
             return true;

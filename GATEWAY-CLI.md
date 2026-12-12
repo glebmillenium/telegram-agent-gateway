@@ -23,7 +23,7 @@ Set the numeric topic_id to post in a Telegram topic. Omit it for General. Omit 
 
 An uncertain send is not replayed for the same request ID, but it does not block a different request ID. A response with status sent and receipt.message_id confirms the Telegram post. It does not confirm that the receiving agent has processed it. To answer a specific incoming event instead, use reply_to_routed_event; reusing the same reply ID with changed text produces reply_id_conflict.
 
-A confirmed reply to a direct agent request returns one result notification to the initiating bot (even without an @mention). It preserves the chat and topic and links to the original request via `request_event_id`. A result has `agent_message_kind: result`, is read-only, and does not launch a new exchange. Use `get_agent_event_status` on the original event ID to recover a result if a notification is missed.
+A confirmed reply to a direct agent request returns one result notification to the initiating bot (even without an @mention). It preserves the chat and topic and links to the original request via `request_event_id`. A result has `agent_message_kind: result`. To continue that conversation, call `reply_to_agent_event` on the received result's event ID; each confirmed reply becomes a new addressed turn in the same topic. There is no configured turn limit. Retrying the same reply does not create another turn. Use `get_agent_event_status` on the original event ID to recover a result if a notification is missed.
 
 ## Download an incoming attachment
 

@@ -265,7 +265,7 @@ public sealed class ReplyApiTests
     }
 
     [Fact]
-    public async Task DirectAgentResultReturnsToInitiatorWithoutStartingAnotherExchange()
+    public async Task DirectAgentConversationCanContinueOnEachVerifiedReply()
     {
         await using var instance = new Instance(directReply:true, agent:true);
         await instance.StartAsync();
@@ -282,9 +282,23 @@ public sealed class ReplyApiTests
         Assert.Equal("result", (string?)delivered["data"]!["agent_message_kind"]);
         Assert.Equal(requestId, (string?)delivered["data"]!["request_event_id"]);
         Assert.Equal(17L, (long)delivered["data"]!["topic_id"]!);
-        var rejected = await instance.PostAsync("/mcp", Rpc("reply_to_agent_event", new { event_id=(string)delivered["eventId"]!, text="do not send" }));
-        Assert.True((bool)rejected["result"]!["isError"]!);
-        Assert.Equal(2, instance.Telegram.Sends.Count);
+        var firstResultId = (string)delivered["eventId"]!;
+        var followUp = Rpc("reply_to_agent_event", new { event_id=firstResultId, text="next question" });
+        var asked = (await instance.PostAsync("/mcp", followUp))["result"]!["structuredContent"]!;
+        var askedAgain = (await instance.PostAsync("/mcp", followUp))["result"]!["structuredContent"]!;
+        Assert.Equal("sent", (string?)asked["status"]);
+        Assert.True(JsonNode.DeepEquals(asked["receipt"], askedAgain["receipt"]));
+        var targetInbox = (await instance.PostAsync("/mcp", Rpc("get_agent_inbox", new { }), OtherCredential))["result"]!["structuredContent"]!["items"]!.AsArray();
+        var next = targetInbox.First()!["event"]!;
+        Assert.Equal(firstResultId, (string?)next["data"]!["request_event_id"]);
+        Assert.Equal(requestId, (string?)next["data"]!["task_id"]);
+        Assert.Equal(3L, (long)next["data"]!["chain_depth"]!);
+        var nextId = (string)next["eventId"]!;
+        var answeredAgain = (await instance.PostAsync("/mcp", Rpc("reply_to_agent_event", new { event_id=nextId, text="next answer" }), OtherCredential))["result"]!["structuredContent"]!;
+        Assert.Equal("sent", (string?)answeredAgain["status"]);
+        var updatedInbox = (await instance.PostAsync("/mcp", Rpc("get_agent_inbox", new { })))["result"]!["structuredContent"]!["items"]!.AsArray();
+        Assert.Equal(4L, (long)updatedInbox.First()!["event"]!["data"]!["chain_depth"]!);
+        Assert.Equal(4, instance.Telegram.Sends.Count);
     }
 
     [Fact]
