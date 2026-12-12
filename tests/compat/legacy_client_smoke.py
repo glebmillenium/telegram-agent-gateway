@@ -116,7 +116,7 @@ def main():
         config.write_text(json.dumps({"port": port, "stateDirectory": str(fixture / "db"),
             "bots": [{"id": bot_name, "polling": True, "tokenEnv": "TMP_SMOKE_BOT",
                       "options": {"username": bot_name, "expected_bot_id": 912345, "api_base": f"http://127.0.0.1:{telegram.server_port}",
-                                  "scopes":[{"chat_id":chat,"topic_id":topic}], "allowed_sender_ids":[111]},
+                                  "scopes":[{"chat_id":chat,"topic_id":topic}]},
                       "routes": [], "replySources": [{"id": "incoming", "tokenEnv": "TMP_SMOKE_REPLY"}]}]}))
         auth = fixture / "fake-auth.json"
         auth.write_text(json.dumps({"version":1, "bearer":bearer}))

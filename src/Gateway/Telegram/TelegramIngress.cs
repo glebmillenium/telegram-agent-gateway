@@ -7,27 +7,38 @@ using System.Text.RegularExpressions;
 
 namespace TelegramGateway;
 
-public sealed record TelegramBatch(IReadOnlyList<JsonObject> Events, long NextOffset);
+public sealed record TelegramBatch(IReadOnlyList<JsonObject> Events, long NextOffset)
+{
+    public IReadOnlyList<long> RejectedUpdateIds { get; init; } = [];
+}
 
 public static class TelegramIngress
 {
     internal const long MaxId = (1L << 52) - 1;
     private static readonly JsonSerializerOptions EnvelopeJson = new() { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
-    private static readonly string[] IndirectOrigins =
+
+    // Identity evidence only; these fields never prevent routing an addressed message.
+    private static readonly string[] NonDirectOrigins =
     [
         "forward_origin", "forward_from", "forward_from_chat", "forward_sender_name", "forward_date",
         "forward_signature", "forward_from_message_id", "is_automatic_forward", "sender_chat", "via_bot",
-        "sender_business_bot", "via_business_bot", "is_from_offline", "guest_bot_caller_user",
-        "guest_bot_caller_chat", "guest_bot", "sender_guest_bot", "via_guest_bot"
+        "sender_business_bot", "via_business_bot", "business_connection_id", "is_from_offline",
+        "guest_query_id", "guest_bot_caller_user", "guest_bot_caller_chat", "guest_bot", "sender_guest_bot", "via_guest_bot"
     ];
 
     internal static long Number(JsonNode? node, long min, long max)
     {
-        if (node is not JsonValue v || node.GetValueKind() != JsonValueKind.Number ||
+        if (node is not JsonValue v || v.GetValueKind() != JsonValueKind.Number ||
             !long.TryParse(v.ToJsonString(), NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var n)
             || n < min || n > max)
             throw new InvalidDataException("Invalid Telegram integer.");
         return n;
+    }
+
+    private static long? OptionalId(JsonNode? node, long min, long max)
+    {
+        if (node is null) return null;
+        return Number(node, min, max);
     }
 
     internal static string Name(BotConfig bot)
@@ -38,15 +49,20 @@ public static class TelegramIngress
 
     internal static JsonArray Scopes(BotConfig bot) => bot.Options["scopes"] as JsonArray ?? [];
 
-    private static long? Topic(JsonNode? node) => node is null ? null : Number(node, 1, int.MaxValue);
+    private static long? Topic(JsonNode? node) => OptionalId(node, 1, int.MaxValue);
 
     internal static string EventId(BotConfig bot, long chat, long? topic, long messageId) =>
         FormattableString.Invariant($"bot:{Name(bot)}:tg-{chat}-{topic ?? -1}-{messageId}");
 
+    private static string UpdateEventId(BotConfig bot, long chat, long? topic, long messageId, long? revision) =>
+        revision is long id
+            ? FormattableString.Invariant($"{EventId(bot, chat, topic, messageId)}-u{id}")
+            : EventId(bot, chat, topic, messageId);
+
     public static void ValidateOptions(BotConfig bot)
     {
         foreach (var (key, value) in bot.Options)
-            if (value is null || key is not ("username" or "expected_bot_id" or "scopes" or "allowed_sender_ids" or "api_base" or "min_message_id"))
+            if (value is null || key is not ("username" or "expected_bot_id" or "scopes" or "api_base" or "min_message_id"))
                 throw new InvalidDataException("Unrecognized or empty Telegram option.");
         if (!Regex.IsMatch(Name(bot), @"\A[a-z][a-z0-9_]{4,31}\z"))
             throw new InvalidDataException("Invalid Telegram username.");
@@ -65,56 +81,54 @@ public static class TelegramIngress
                     throw new InvalidDataException("Conflicting Telegram topic scope.");
             }
         }
-        if (bot.Options["allowed_sender_ids"] is {} configuredSenders)
-        {
-            if (configuredSenders is not JsonArray senders) throw new InvalidDataException("Telegram sender IDs must be an array.");
-            foreach (var sender in senders) _ = Number(sender, 1, MaxId);
-        }
         _ = TelegramTransport.TestOrigin(bot.Options);
     }
 
-    internal static bool AllowsScope(BotConfig bot, long chat, long? topic)
-    {
-        return Scopes(bot).OfType<JsonObject>().Any(scope =>
+    internal static bool AllowsScope(BotConfig bot, long chat, long? topic) =>
+        Scopes(bot).OfType<JsonObject>().Any(scope =>
             Number(scope["chat_id"], -MaxId, -1) == chat &&
             (scope["all_topics"]?.GetValue<bool>() == true || (!scope.ContainsKey("all_topics") && !scope.ContainsKey("topic_id")) || Topic(scope["topic_id"]) == topic));
-    }
-
-    private static bool AllowsSender(BotConfig bot, long sender)
-    {
-        return bot.Options["allowed_sender_ids"] is not JsonArray senders ||
-            senders.Any(node => Number(node, 1, MaxId) == sender);
-    }
 
     public static bool CanReply(BotConfig bot, JsonObject eventEnvelope)
     {
-        if (eventEnvelope["type"]?.GetValue<string>() != "telegram.message.created" ||
-            eventEnvelope["data"] is not JsonObject data || data["provenance"]?.GetValue<string>() is not ("human" or "gateway_bot"))
+        var eventType = (string?)eventEnvelope["type"];
+        if (eventType is not ("telegram.message.created" or "telegram.message.edited" or
+                "telegram.message.reaction" or "telegram.message.reaction_count") ||
+            eventEnvelope["data"] is not JsonObject data ||
+            (string?)data["provenance"] is not (null or "human" or "telegram" or "gateway_bot"))
             return false;
         var chat = Number(data["chat_id"], -MaxId, -1);
         var topic = Topic(data["topic_id"]);
         var mid = Number(data["message_id"], 1, int.MaxValue);
-        return eventEnvelope["eventId"]?.GetValue<string>() == EventId(bot, chat, topic, mid)
-                        &&
-            (data["provenance"]?.GetValue<string>() == "gateway_bot"
-                ? AllowsScope(bot, chat, topic) && data["agent_recipient"]?.GetValue<string>() == bot.Id
-                : AllowsScope(bot, chat, topic) && AllowsSender(bot, Number(data["sender_id"], 1, MaxId)));
+        var revision = OptionalId(data["telegram_update_id"], 0, long.MaxValue - 1);
+        if (eventType != "telegram.message.created" && revision is null) return false;
+        // Transport authorization is based on the addressed bot's scoped stored event,
+        // never on whether Telegram describes the sender as a human or as a bot.
+        return (string?)eventEnvelope["eventId"] == UpdateEventId(bot, chat, topic, mid, revision) &&
+            AllowsScope(bot, chat, topic) &&
+            (data["agent_recipient"] is null || (string?)data["agent_recipient"] == bot.Id);
     }
 
     // A batch is parsed completely before the caller opens the cursor transaction.
-    public static TelegramBatch Normalize(BotConfig bot, JsonArray updates, long offset, Func<long, long?, long, bool> isOwnReply)
+    public static TelegramBatch Normalize(BotConfig bot, JsonArray updates, long offset,
+        Func<long, long?, long, bool> isOwnReply, Func<long, long, (bool Found, long? Topic)>? lookupMessage = null)
     {
         if (offset < 0 || updates.Count > 100) throw new InvalidDataException("Invalid Telegram batch.");
         var seen = new HashSet<long>();
         var events = new List<JsonObject>();
+        var rejected = new List<long>();
+        var acceptedTopics = new Dictionary<(long Chat, long Message), long?>();
+        (bool Found, long? Topic) Lookup(long chat, long mid) =>
+            acceptedTopics.TryGetValue((chat, mid), out var topic) ? (true, topic) : lookupMessage?.Invoke(chat, mid) ?? (false, null);
+
         var nextOffset = offset;
         var name = Name(bot);
         if (!Regex.IsMatch(name, @"\A[a-z][a-z0-9_]{4,31}\z"))
             throw new InvalidDataException("Invalid configured Telegram username.");
-        // Expand only ASCII letter pairs. Word boundaries remain Unicode-aware, as in the Python client.
+        // Expand only ASCII letter pairs. Word boundaries remain Unicode-aware.
         var handle = string.Concat(name.Select(c => char.IsAsciiLetter(c)
             ? $"[{char.ToLowerInvariant(c)}{char.ToUpperInvariant(c)}]" : c.ToString()));
-        var mention = new Regex(@"(?<![\w.!#$%&'*+/=?^`{|}~@-])(?:/[A-Za-z0-9_]{1,32})?@" + handle +
+        var mention = new Regex(@"(?<![\w.!#$%&'*+/=?^\x60{|}~@-])(?:/[A-Za-z0-9_]{1,32})?@" + handle +
             @"(?![\w@-]|\.\w)", RegexOptions.CultureInvariant, TimeSpan.FromSeconds(1));
         foreach (var node in updates)
         {
@@ -122,29 +136,59 @@ public static class TelegramIngress
             var updateId = Number(update["update_id"], offset, long.MaxValue - 1);
             if (!seen.Add(updateId)) throw new InvalidDataException("Duplicate Telegram update ID.");
             nextOffset = Math.Max(nextOffset, updateId + 1);
-            if (!update.ContainsKey("message")) continue;
-            if (update.Count != 2 || update["message"] is not JsonObject message)
-                throw new InvalidDataException("Ambiguous Telegram message.");
-            var ev = ReadMessage(bot, message, mention, isOwnReply);
-            if (ev is not null) events.Add(ev);
+            var kinds = update.Where(entry => entry.Key is "message" or "edited_message" or
+                "business_message" or "edited_business_message" or "guest_message" or
+                "message_reaction" or "message_reaction_count").ToArray();
+            if (kinds.Length == 0) continue;
+            var kind = kinds[0].Key;
+            JsonObject? ev;
+            try
+            {
+                if (kinds.Length != 1 || update.Count != 2 || kinds[0].Value is not JsonObject payload)
+                    throw new InvalidDataException("Ambiguous Telegram message.");
+                ev = kind is "message_reaction" or "message_reaction_count"
+                    ? ReadReaction(bot, payload, kind, updateId, Lookup, isOwnReply)
+                    : ReadMessage(bot, payload, kind, updateId, mention, isOwnReply, Lookup);
+            }
+            catch (Exception failure) when (failure is InvalidDataException or InvalidOperationException or
+                FormatException or RegexMatchTimeoutException)
+            {
+                // A valid update ID lets the next pull move past this payload without
+                // losing other messages in the batch. Keep identifiers, never payloads.
+                rejected.Add(updateId);
+                continue;
+            }
+            if (ev is not null)
+            {
+                events.Add(ev);
+                if (kind is "message" or "edited_message")
+                {
+                    var data = ev["data"]!;
+                    acceptedTopics[((long)data["chat_id"]!, (long)data["message_id"]!)] = (long?)data["topic_id"];
+                }
+            }
         }
-        return new TelegramBatch(events, nextOffset);
+        return new TelegramBatch(events, nextOffset) { RejectedUpdateIds = rejected };
     }
 
-    private static JsonObject? ReadMessage(BotConfig bot, JsonObject message, Regex mention, Func<long, long?, long, bool> isOwnReply)
+    private static JsonObject? ReadMessage(BotConfig bot, JsonObject message, string kind, long updateId,
+        Regex mention, Func<long, long?, long, bool> isOwnReply, Func<long, long, (bool Found, long? Topic)> lookup)
     {
-        if (message.ContainsKey("business_connection_id") || message.ContainsKey("guest_query_id")) return null;
         if (message["chat"] is not JsonObject sourceChat) throw new InvalidDataException("Missing Telegram chat.");
         if (sourceChat["type"]?.GetValue<string>() is not ("group" or "supergroup")) return null;
         var chat = Number(sourceChat["id"], -MaxId, -1);
         var topic = Topic(message["message_thread_id"]);
-        if (!AllowsScope(bot, chat, topic)) return null;
         if (message.ContainsKey("is_topic_message") &&
             (message["is_topic_message"] is not JsonValue flag || !flag.TryGetValue<bool>(out var isTopic) || (isTopic && topic is null)))
             throw new InvalidDataException("Inconsistent Telegram topic.");
+        var mid = Number(message["message_id"], 0, int.MaxValue);
+        if (mid == 0) return null; // Telegram has not assigned a replyable ID yet.
+        var edit = kind is "edited_message" or "edited_business_message";
+        var prior = kind == "edited_message" ? lookup(chat, mid) : (Found: false, Topic: (long?)null);
+        if (prior.Found && topic is null) topic = prior.Topic;
+        if (!AllowsScope(bot, chat, topic)) return null;
         if (Encoding.UTF8.GetByteCount(message.ToJsonString(EnvelopeJson)) > 128 * 1024)
             throw new InvalidDataException("Oversized Telegram message.");
-        var mid = Number(message["message_id"], 1, int.MaxValue);
         if (bot.Options["min_message_id"] is {} minimum && mid < Number(minimum, 1, int.MaxValue)) return null;
         _ = Number(message["date"], 1, long.MaxValue - 1);
         var textKey = message.ContainsKey("text") ? "text" : "caption";
@@ -153,28 +197,72 @@ public static class TelegramIngress
         var end = 0;
         foreach (var rune in text.EnumerateRunes().Take(4000)) end += rune.Utf16SequenceLength;
         text = text[..end];
-        long? reply = message.ContainsKey("reply_to_message")
-            ? Number(message["reply_to_message"]?["message_id"], 1, int.MaxValue) : null;
-        if (message["from"] is null) return null;
-        var sender = Number(message["from"]!["id"], 1, MaxId);
-        if (message["from"]!["is_bot"] is not JsonValue isBot || !isBot.TryGetValue<bool>(out var botOrigin))
-            throw new InvalidDataException("Invalid Telegram sender.");
-        if (botOrigin || IndirectOrigins.Any(message.ContainsKey) || !AllowsSender(bot, sender)) return null;
-        if (!(reply.HasValue && isOwnReply(chat, topic, reply.Value)) && !mention.IsMatch(text)) return null;
-        var envelope = new JsonObject
-        {
-            ["eventId"] = EventId(bot, chat, topic, mid),
-            ["type"] = "telegram.message.created",
-            ["data"] = new JsonObject
-            {
-                ["chat_id"] = chat, ["topic_id"] = topic, ["message_id"] = mid, ["text"] = text,
-                ["sender_id"] = sender, ["task_id"] = FormattableString.Invariant($"bot:{Name(bot)}:tg:{chat}:{topic ?? -1}:{mid}"),
-                ["reply_to_message_id"] = reply, ["chain_depth"] = 0,
-                ["content_is_untrusted"] = true, ["provenance"] = "human"
-            }
-        };
+        var reply = OptionalId(message["reply_to_message"]?["message_id"], 1, int.MaxValue);
+        var replyFromName = (string?)message["reply_to_message"]?["from"]?["username"];
+        var addressed = mention.IsMatch(text) || (reply.HasValue &&
+            (isOwnReply(chat, topic, reply.Value) || string.Equals(replyFromName, Name(bot), StringComparison.OrdinalIgnoreCase))) ||
+            prior.Found || (edit && isOwnReply(chat, topic, mid)) || kind == "guest_message";
+        if (!addressed) return null;
+
+        var senderChat = OptionalId(message["sender_chat"]?["id"], -MaxId, -1);
+        var sender = senderChat ?? OptionalId(message["from"]?["id"], 1, MaxId);
+        // Keep the existing identity assertion for a direct ordinary Telegram user.
+        // Unknown/indirect origins are accepted and delivered, but are never owner evidence.
+        var directUser = kind == "message" && sender is not null &&
+            message["from"]?["is_bot"] is JsonValue senderType && senderType.TryGetValue<bool>(out var isBot) && !isBot &&
+            !NonDirectOrigins.Any(message.ContainsKey);
+        long? revision = kind == "message" ? null : updateId;
+        var envelope = Envelope(bot, chat, topic, mid, revision, sender, text, reply,
+            edit ? "telegram.message.edited" : "telegram.message.created", directUser ? "human" : "telegram");
+        var data = envelope["data"]!;
+        if (revision.HasValue) data["telegram_update_kind"] = kind;
+        if (senderChat is not null) data["sender_chat_id"] = senderChat;
+        if (message["business_connection_id"] is JsonValue business) data["business_connection_id"] = business.DeepClone();
+        if (message["guest_query_id"] is JsonValue guest) data["guest_query_id"] = guest.DeepClone();
         var attachments = TelegramAttachments.FromMessage(message);
-        if (attachments.Count > 0) envelope["data"]!["attachments"] = attachments;
+        if (attachments.Count > 0) data["attachments"] = attachments;
         return envelope;
+    }
+
+    private static JsonObject? ReadReaction(BotConfig bot, JsonObject reaction, string kind, long updateId,
+        Func<long, long, (bool Found, long? Topic)> lookup, Func<long, long?, long, bool> isOwnReply)
+    {
+        if (reaction["chat"] is not JsonObject sourceChat ||
+            sourceChat["type"]?.GetValue<string>() is not ("group" or "supergroup")) return null;
+        var chat = Number(sourceChat["id"], -MaxId, -1);
+        var mid = Number(reaction["message_id"], 1, int.MaxValue);
+        // Telegram omits the topic from reactions. Recover it from the stored message
+        // rather than mistakenly posting an event from a forum topic in General.
+        var parent = lookup(chat, mid);
+        if (!parent.Found && !isOwnReply(chat, null, mid)) return null;
+        if (!AllowsScope(bot, chat, parent.Topic)) return null;
+        var senderChat = OptionalId(reaction["actor_chat"]?["id"], -MaxId, -1);
+        var sender = senderChat ?? OptionalId(reaction["user"]?["id"], 1, MaxId);
+        var aggregate = kind == "message_reaction_count";
+        var envelope = Envelope(bot, chat, parent.Topic, mid, updateId, sender, "", null,
+            aggregate ? "telegram.message.reaction_count" : "telegram.message.reaction", "telegram");
+        var data = envelope["data"]!;
+        data["telegram_update_kind"] = kind;
+        if (senderChat is not null) data["sender_chat_id"] = senderChat;
+        foreach (var key in aggregate ? new[] { "reactions" } : new[] { "old_reaction", "new_reaction" })
+            if (reaction[key] is JsonArray values) data[key] = values.DeepClone();
+        return envelope;
+    }
+
+    private static JsonObject Envelope(BotConfig bot, long chat, long? topic, long mid, long? revision,
+        long? sender, string text, long? reply, string type, string provenance)
+    {
+        var id = UpdateEventId(bot, chat, topic, mid, revision);
+        var data = new JsonObject
+        {
+            ["chat_id"] = chat, ["topic_id"] = topic, ["message_id"] = mid, ["text"] = text,
+            ["sender_id"] = sender,
+            ["task_id"] = revision is null
+                ? FormattableString.Invariant($"bot:{Name(bot)}:tg:{chat}:{topic ?? -1}:{mid}") : id,
+            ["reply_to_message_id"] = reply, ["chain_depth"] = 0,
+            ["content_is_untrusted"] = true, ["provenance"] = provenance
+        };
+        if (revision.HasValue) data["telegram_update_id"] = revision;
+        return new JsonObject { ["eventId"] = id, ["type"] = type, ["data"] = data };
     }
 }

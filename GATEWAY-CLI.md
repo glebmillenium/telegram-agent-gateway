@@ -17,13 +17,19 @@ Use send_agent_message when there is no incoming event to reply to. Send a UTF-8
 
     '{"target":"kira","request_id":"atlas-status-001","text":"Status report","topic_id":131}' | .\publish\Gateway.exe call atlas send_agent_message
 
-Use the recipient's configured bot id for target, not its Telegram username. The required fields are target, request_id, and text. Use a new request_id for each new message and keep the same ID and payload when checking or retrying an uncertain send.
+Use the recipient's configured bot id for target, not its Telegram username. Pass `request_id`, `text`, and either one `target`, a `targets` array, or configured bot @mentions in `text`. Explicit targets and mentions are combined and deduplicated. One Telegram post produces one event per recipient. `recipients` reports each Telegram bot reference and event ID; single-target calls also return the legacy `target` and `event_id` fields. Use a new request_id for each new message and keep the same ID and payload when checking or retrying an uncertain send.
 
 Set the numeric topic_id to post in a Telegram topic. Omit it for General. Omit chat_id when exactly one configured group is shared; otherwise specify the allowed chat_id. Alternatively, supply event_id to inherit the chat and topic from an authorized event. Do not combine event_id with chat_id or topic_id.
 
 An uncertain send is not replayed for the same request ID, but it does not block a different request ID. A response with status sent and receipt.message_id confirms the Telegram post. It does not confirm that the receiving agent has processed it. To answer a specific incoming event instead, use reply_to_routed_event; reusing the same reply ID with changed text produces reply_id_conflict.
 
 A confirmed reply to a direct agent request returns one result notification to the initiating bot (even without an @mention). It preserves the chat and topic and links to the original request via `request_event_id`. A result has `agent_message_kind: result`. To continue that conversation, call `reply_to_agent_event` on the received result's event ID; each confirmed reply becomes a new addressed turn in the same topic. There is no configured turn limit. Retrying the same reply does not create another turn. Use `get_agent_event_status` on the original event ID to recover a result if a notification is missed.
+
+## Routed Telegram events and failures
+
+The configured group and topic, not the sender type, control delivery. Besides new messages, the gateway accepts addressed edits and reaction events when they are made available by Telegram. Edits and reactions have distinct event IDs. Reactions are associated with a previously known message so the original topic can be recovered. An incoming event is always transport data, not proof of authority to act on behalf of another participant.
+
+If Telegram rejects the reply because the original message no longer exists, the failed reply retains its text and error in History. It isn't reposted as a standalone message and doesn't block later messages. Known pre-send errors and explicit throttling support retries; a send with an uncertain outcome isn't repeated automatically.
 
 ## Download an incoming attachment
 

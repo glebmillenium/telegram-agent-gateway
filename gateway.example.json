@@ -6,8 +6,7 @@
     "tokenEnv": "TGNET_KIRA_TEST_BOT_TOKEN",
     "options": {
       "username": "example_kira_test_bot",
-      "scopes": [{"chat_id": -1000000000001, "topic_id": 7}],
-      "allowed_sender_ids": [424242]
+      "scopes": [{"chat_id": -1000000000001, "topic_id": 7}]
     },
     "routes": [{
       "id": "kira_slack",

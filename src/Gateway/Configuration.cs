@@ -12,8 +12,6 @@ public sealed class GatewayConfig
     public int Port { get; init; } = 8876;
     public string StateDirectory { get; set; } = "state/dotnet-sidecar";
     public List<BotConfig> Bots { get; init; } = [];
-    public long? AgentChat { get; init; }
-    public int? AgentTopic { get; init; }
     public string ApiBase => $"http://127.0.0.1:{Port}";
 
     public static GatewayConfig Load(string file, bool verifyRouteEnvironment = true)
@@ -30,7 +28,7 @@ public sealed class GatewayConfig
                 JsonObject? nested = null;
                 foreach (var item in bot.ToArray())
                 {
-                    if (item.Key is not ("username" or "expected_bot_id" or "scopes" or "allowed_sender_ids" or "api_base" or "min_message_id"))
+                    if (item.Key is not ("username" or "expected_bot_id" or "scopes" or "api_base" or "min_message_id"))
                         continue;
                     if (bot.ContainsKey("options")) throw new InvalidDataException("Do not mix flat and nested bot fields.");
                     nested ??= new JsonObject();
@@ -77,9 +75,6 @@ public sealed class GatewayConfig
     {
         if (Port is < 1 or > 65535 || string.IsNullOrWhiteSpace(StateDirectory))
             throw new InvalidDataException("Invalid port or stateDirectory");
-        if ((AgentChat is null) != (AgentTopic is null) ||
-            AgentChat is >= 0 or < -TelegramIngress.MaxId || AgentTopic is <= 0)
-            throw new InvalidDataException("Agent channel requires an exact group and topic.");
         var ids = new HashSet<string>(StringComparer.Ordinal);
         var botTokens = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var usernames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -94,8 +89,6 @@ public sealed class GatewayConfig
             {
                 if (!ValidId(route.Id) || !routeIds.Add(route.Id) || route.Type is not ("slack" or "webhook" or "codex"))
                     throw new InvalidDataException("Invalid or duplicate route");
-                                if (route.AgentOnly && (route.Type != "webhook" || AgentTopic is null || route.TopicId != AgentTopic))
-                    throw new InvalidDataException("Agent-only route must be a webhook inside the agent topic.");
                 if (route.TopicId is <= 0)
                     throw new InvalidDataException("A route topic must be positive");
                 if (verifyRouteEnvironment) RouteOptions.ValidateDefinition(route);
@@ -105,9 +98,6 @@ public sealed class GatewayConfig
                     throw new InvalidDataException("Codex callback requires a reply source for this bot");
             }
             TelegramIngress.ValidateOptions(bot);
-            bot.AgentChat = AgentChat is long group &&
-                TelegramIngress.Scopes(bot).Any(s => (long?)s?["chat_id"] == group) ? AgentChat : null;
-            bot.AgentTopic = bot.AgentChat is not null ? AgentTopic : null;
             if (!usernames.Add(TelegramIngress.Name(bot)))
                 throw new InvalidDataException("Each Telegram username must belong to one bot");
             if (bot.ReplyTokenEnv is not null && bot.ReplySources.Count != 0)
@@ -144,8 +134,6 @@ public sealed class BotConfig
 {
     public required string Id { get; init; }
     public required string TokenEnv { get; init; }
-    [JsonIgnore] internal long? AgentChat { get; set; }
-    [JsonIgnore] internal int? AgentTopic { get; set; }
     public JsonObject Options { get; init; } = new();
     public List<RouteConfig> Routes { get; init; } = [];
     public List<ReplySource> ReplySources { get; init; } = [];
@@ -162,7 +150,7 @@ public sealed class BotConfig
         }
     }
     // Bind stored events to the original policy and destinations across restarts.
-    public string Fingerprint() => Hash.Of(JsonSerializer.Serialize(new { Id, TokenEnv, Options, Routes = Routes.Where(r => !r.AgentOnly), ReplySources = EffectiveReplySources }));
+    public string Fingerprint() => Hash.Of(JsonSerializer.Serialize(new { Id, TokenEnv, Options, Routes, ReplySources = EffectiveReplySources }));
 }
 
 public sealed class RouteConfig
@@ -171,7 +159,6 @@ public sealed class RouteConfig
     public required string Type { get; init; }
     public JsonObject Options { get; init; } = new();
     public int? TopicId { get; init; }
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] public bool AgentOnly { get; init; }
     [JsonIgnore] public int MaxAttempts => (int?)Options["max_attempts"] ?? 3;
     [JsonIgnore] public int RetrySeconds => (int?)Options["retry_seconds"] ?? 5;
     [JsonIgnore] public int TimeoutSeconds => (int?)Options["timeout_seconds"] ?? (Type == "codex" ? 200 : 20);

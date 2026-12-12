@@ -22,9 +22,14 @@ public sealed class TelegramPoller(GatewayConfig config, GatewayStore store, Tel
             {
                 var offset = store.GetOffset(bot.Id);
                 var batch = await telegram.PollAsync(bot, offset,
-                    (chat, topic, mid) => store.IsOwnReply(bot.Id, chat, topic, mid), ct);
+                    (chat, topic, mid) => store.IsOwnReply(bot.Id, chat, topic, mid), ct,
+                    (chat, mid) => store.LookupTelegramMessage(bot.Id, chat, mid));
                 if (batch.NextOffset != offset)
+                {
                     store.AcceptBatch(bot, batch.Events, batch.NextOffset);
+                    foreach (var updateId in batch.RejectedUpdateIds)
+                        logger.LogWarning("Telegram update {UpdateId} rejected for {Bot}: malformed payload.", updateId, bot.Id);
+                }
                 backoff = 1;
                 if (batch.NextOffset == offset) await Task.Delay(250, ct);
                 continue;

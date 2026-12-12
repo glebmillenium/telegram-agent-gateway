@@ -9,7 +9,7 @@ public sealed partial class GatewayStore
         lock (gate) {
             var rows = Rows("""
                 SELECT id,body FROM events WHERE bot=$p0 AND policy=$p1
-                AND json_extract(body,'$.data.provenance')='gateway_bot' ORDER BY rowid DESC LIMIT 20
+                ORDER BY rowid DESC LIMIT 20
                 """,bot.Id,bot.Fingerprint());
             var result = new JsonArray();
             foreach (var row in rows.OfType<JsonObject>()) {
@@ -21,16 +21,14 @@ public sealed partial class GatewayStore
         }
     }
 
-    internal void EnsureAgentWake(BotConfig bot, string id)
+    internal static HashSet<string> MentionedBotNames(string text) => OutboundMention.Matches(text)
+        .Select(match => match.Groups["name"].Value).ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+    internal void AcceptAgentFanout(IReadOnlyList<(BotConfig Bot, JsonObject Event)> fanout)
     {
         Write(() =>
         {
-            foreach (var route in bot.Routes.Where(r=>r.AgentOnly))
-                Execute("""
-                    INSERT OR IGNORE INTO deliveries(event,bot,route)
-                    SELECT id,bot,$p2 FROM events WHERE id=$p0 AND bot=$p1 AND policy=$p3
-                    AND (topic=$p4 OR $p4 IS NULL) AND json_extract(body,'$.data.provenance')='gateway_bot'
-                    """,id,bot.Id,route.Id,bot.Fingerprint(),route.TopicId);
+            foreach (var (bot, envelope) in fanout) AcceptEvent(bot, envelope);
             return true;
         });
     }
@@ -51,15 +49,16 @@ public sealed partial class GatewayStore
 
     internal string? AgentReplyText(string id) {
         lock (gate) return (string?)Scalar("""
-            SELECT text FROM replies WHERE event=$p0 AND key='agent_result' AND state='sent' ORDER BY rowid LIMIT 1
+            SELECT text FROM replies WHERE event=$p0 AND state='sent' ORDER BY rowid DESC LIMIT 1
             """,id);
     }
 
     internal bool AgentStatusAllowed(BotConfig bot, string id) {
         lock (gate) return Scalar("""
-            SELECT 1 FROM events WHERE id=$p0 AND json_extract(body,'$.data.provenance')='gateway_bot'
-            AND (bot=$p1 OR json_extract(body,'$.data.agent_sender')=$p1)
-            """,id,bot.Id) is not null;
+            SELECT 1 FROM events WHERE id=$p0 AND
+                ((bot=$p1 AND policy=$p2) OR
+                 (json_extract(body,'$.data.provenance')='gateway_bot' AND json_extract(body,'$.data.agent_sender')=$p1))
+            """,id,bot.Id,bot.Fingerprint()) is not null;
     }
 }
 
@@ -82,16 +81,14 @@ internal sealed class AgentChannel(GatewayConfig config, GatewayStore store, Sta
             if(args.Count!=2) throw new ApiError("invalid_arguments");
             return await replies.SubmitAsync(bot,source,String(args,"event_id"),String(args,"text"),null,ct,agent:true);
         }
-        if (args.Any(a => a.Key is not ("target" or "request_id" or "text" or "event_id" or "topic_id" or "chat_id"))) throw new ApiError("invalid_arguments");
-        var targetRef=String(args,"target");
-        var target=config.Bots.SingleOrDefault(x=>x.Id==targetRef);
-        if(target is null || target.Id==bot.Id)
-            throw new ApiError("agent_target_unavailable",403);
+        if (args.Any(a => a.Key is not ("target" or "targets" or "request_id" or "text" or "event_id" or "topic_id" or "chat_id")))
+            throw new ApiError("invalid_arguments");
         var text=String(args,"text");
         var requestId=String(args,"request_id");
         if (string.IsNullOrWhiteSpace(text) || text.Contains('\0') || text.EnumerateRunes().Count()>3900 ||
             string.IsNullOrWhiteSpace(requestId) || requestId.Contains('\0') || requestId.Length>200)
             throw new ApiError("invalid_arguments");
+        var targets = Recipients(bot, args, text);
         long chat;
         int? topic = null;
         if (args.ContainsKey("event_id"))
@@ -110,13 +107,14 @@ internal sealed class AgentChannel(GatewayConfig config, GatewayStore store, Sta
             {
                 var shared = TelegramIngress.Scopes(bot).OfType<JsonObject>()
                     .Select(s => (long)s["chat_id"]!).Distinct()
-                    .Where(g => TelegramIngress.AllowsScope(bot,g,topic) && TelegramIngress.AllowsScope(target,g,topic)).ToArray();
+                    .Where(g => TelegramIngress.AllowsScope(bot,g,topic) && targets.All(target => TelegramIngress.AllowsScope(target,g,topic))).ToArray();
                 if (shared.Length != 1) throw new ApiError("agent_shared_chat_required");
                 chat = shared[0];
             }
         }
         var senderId=TelegramIngress.Number(bot.Options["expected_bot_id"],1,TelegramIngress.MaxId);
-        var telegramText = "Для @" + TelegramIngress.Name(target) + ":\n" + text;
+        // The canonical visible address list also binds idempotency to the full recipient set.
+        var telegramText = "Для " + string.Join(", ", targets.Select(target => "@" + TelegramIngress.Name(target))) + ":\n" + text;
         var idempotency="agent-send:"+requestId;
         if (store.PriorAgentSend(bot.Id,requestId) is { } prior)
         {
@@ -128,7 +126,7 @@ internal sealed class AgentChannel(GatewayConfig config, GatewayStore store, Sta
             topic=prior.Topic==0 ? null : prior.Topic;
             idempotency=prior.Task;
         }
-        if (!TelegramIngress.AllowsScope(bot,chat,topic) || !TelegramIngress.AllowsScope(target,chat,topic))
+        if (!TelegramIngress.AllowsScope(bot,chat,topic) || targets.Any(target => !TelegramIngress.AllowsScope(target,chat,topic)))
             throw new ApiError("agent_target_unavailable",403);
         var agentSource = new ReplySource("agent_channel",source.TokenEnv,StandingChat:chat,StandingTopic:topic ?? 0);
         var write = await standing.CallAsync(bot,agentSource,"send_message",
@@ -136,21 +134,76 @@ internal sealed class AgentChannel(GatewayConfig config, GatewayStore store, Sta
         if ((string?)write["status"]!="sent" || write["receipt"] is not JsonObject receipt)
             return write;
         var mid=TelegramIngress.Number(receipt["message_id"],1,int.MaxValue);
-        var evId=TelegramIngress.EventId(target,chat,topic,mid);
-        var envelope=new JsonObject {
-            ["eventId"]=evId,["type"]="telegram.message.created",["data"]=new JsonObject{
-                ["chat_id"]=chat,["topic_id"]=topic is int thread ? JsonValue.Create((long)thread) : null,["message_id"]=mid,["reply_to_message_id"]=null,
-                ["text"]=text,["sender_id"]=senderId,["sender_bot"]=TelegramIngress.Name(bot),
-                ["agent_sender"]=bot.Id,["agent_recipient"]=target.Id,
-                ["task_id"]=evId,["chain_depth"]=1,["content_is_untrusted"]=true,["provenance"]="gateway_bot",
-                ["agent_message_kind"]="request"
-            }
+        var fanout = new List<(BotConfig Bot, JsonObject Event)>(targets.Length);
+        var recipients = new JsonArray();
+        var taskId = targets.Length == 1 ? TelegramIngress.EventId(targets[0],chat,topic,mid) :
+            FormattableString.Invariant($"agent:{bot.Id}:tg-{chat}-{topic ?? -1}-{mid}");
+        foreach (var target in targets)
+        {
+            var evId = TelegramIngress.EventId(target,chat,topic,mid);
+            fanout.Add((target, new JsonObject
+            {
+                ["eventId"]=evId,["type"]="telegram.message.created",["data"]=new JsonObject
+                {
+                    ["chat_id"]=chat,["topic_id"]=topic is int thread ? JsonValue.Create((long)thread) : null,["message_id"]=mid,["reply_to_message_id"]=null,
+                    ["text"]=text,["sender_id"]=senderId,["sender_bot"]=TelegramIngress.Name(bot),
+                    ["agent_sender"]=bot.Id,["agent_recipient"]=target.Id,
+                    ["task_id"]=taskId,["chain_depth"]=1,["content_is_untrusted"]=true,["provenance"]="gateway_bot",
+                    ["agent_message_kind"]="request"
+                }
+            }));
+            recipients.Add(new JsonObject { ["target"]=TelegramIngress.Name(target), ["event_id"]=evId });
+        }
+        store.AcceptAgentFanout(fanout);
+        var result = new JsonObject
+        {
+            ["status"]="sent",["receipt"]=receipt.DeepClone(),["recipients"]=recipients
         };
-        store.AcceptBatch(target,[envelope],0);
-        store.EnsureAgentWake(target,evId);
-        return new JsonObject{["status"]="sent",["event_id"]=evId,["receipt"]=receipt.DeepClone(),
-            ["target"]=TelegramIngress.Name(target)};
+        if (targets.Length == 1)
+        {
+            result["event_id"] = ((string?)fanout[0].Event["eventId"])!;
+            result["target"] = TelegramIngress.Name(targets[0]);
+        }
+        return result;
     }
+
+    private BotConfig[] Recipients(BotConfig sender, JsonObject args, string text)
+    {
+        if (args.ContainsKey("target") && args.ContainsKey("targets"))
+            throw new ApiError("invalid_arguments");
+        var targets = new Dictionary<string, BotConfig>(StringComparer.Ordinal);
+        if (args.ContainsKey("target"))
+            AddExplicit(String(args,"target"));
+        if (args.ContainsKey("targets"))
+        {
+            if (args["targets"] is not JsonArray list || list.Count == 0)
+                throw new ApiError("invalid_arguments");
+            foreach (var node in list)
+            {
+                if (node is not JsonValue item || !item.TryGetValue<string>(out var value))
+                    throw new ApiError("invalid_arguments");
+                AddExplicit(value);
+            }
+        }
+        var mentions = GatewayStore.MentionedBotNames(text);
+        foreach (var bot in config.Bots)
+            if (bot.Id != sender.Id && mentions.Contains(TelegramIngress.Name(bot)))
+                targets.TryAdd(bot.Id, bot);
+        if (targets.Count == 0)
+            throw new ApiError("agent_target_unavailable",403);
+        return targets.Values.OrderBy(TelegramIngress.Name, StringComparer.Ordinal).ToArray();
+
+        void AddExplicit(string name)
+        {
+            var handle = name.StartsWith('@') ? name[1..] : name;
+            var target = config.Bots.FirstOrDefault(b => b.Id == name) ??
+                config.Bots.FirstOrDefault(b => TelegramIngress.Name(b).Equals(handle, StringComparison.OrdinalIgnoreCase));
+            if (target is null || target.Id == sender.Id)
+                throw new ApiError("agent_target_unavailable",403);
+            targets.TryAdd(target.Id,target);
+        }
+    }
+
     private static string String(JsonObject args,string key) =>
         args[key] is JsonValue value && value.TryGetValue<string>(out var text) ? text : throw new ApiError("invalid_arguments");
 }

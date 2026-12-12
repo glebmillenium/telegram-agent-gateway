@@ -107,16 +107,17 @@ public sealed class ReplyService(GatewayConfig config, GatewayStore store, Teleg
 
     public async Task<JsonObject> SubmitAsync(BotConfig bot, ReplySource source, string id, string text, string? replyId, CancellationToken ct, bool agent = false)
     {
-        var ev = Authorize(bot, id, agent ? null : source);
+        var ev = Authorize(bot, id);
         bool fromAgent = (string?)ev.Envelope["data"]?["provenance"] == "gateway_bot";
-        if (agent && !fromAgent || fromAgent && source.VerifiedSlackRoute is not null && !agent)
-            throw new ApiError("event_unavailable",404);
+        if (!(agent && fromAgent) && source.WebhookRoute is { } route && !store.IsRoutedEvent(id, route))
+            throw new ApiError("event_unavailable", 404);
         if (string.IsNullOrWhiteSpace(text) || text.Contains('\0') || text.EnumerateRunes().Count() > 4000)
             throw new ApiError("invalid_text");
         if (replyId != null && !Regex.IsMatch(replyId, @"\A[A-Za-z0-9_.:-]{1,128}\z"))
             throw new ApiError("invalid_reply_id");
         var key = fromAgent ? "agent_result" : source.VerifiedSlackRoute != null ? "verified_slack_reply" : replyId ?? Hash.Of(text);
-        var added = store.ReserveReply(id, source.Id, key, text, fromAgent || source.DirectReply ? null : source.VerifiedSlackRoute, singleReply: source.DirectReply);
+        var verifiedRoute = (agent && fromAgent) || source.DirectReply ? null : source.VerifiedSlackRoute;
+        var added = store.ReserveReply(id, source.Id, key, text, verifiedRoute, singleReply: source.DirectReply);
         if (store.ClaimReply(id, source.Id, key) is {} job) await SendAsync(job, ct);
 
         // A competing request or the background worker can own the send. Return its receipt when available.
@@ -148,9 +149,10 @@ public sealed class ReplyService(GatewayConfig config, GatewayStore store, Teleg
         }
         catch (TelegramRejectedException ex)
         {
-            state = ex.Code == 429 && job.Attempt < 3 ? "queued" : "failed";
+            // Only retry where we know Telegram did not accept the post.
+            state = (ex.Code == 429 || ex.SafeToRetry) && job.Attempt < 3 ? "queued" : "failed";
             delay = Math.Max(1, ex.RetryAfter ?? 5);
-            error = ex.Code == null ? "telegram_preflight_failed" : $"telegram_{ex.Code}";
+            error = ex.Reason ?? (ex.Code == null ? "telegram_preflight_failed" : $"telegram_{ex.Code}");
         }
         catch (Exception)
         {

@@ -61,7 +61,7 @@ public sealed class IsolationTests
                 Port = ((IPEndPoint)port.LocalEndpoint).Port,
                 StateDirectory = directory.FullName,
                 Bots = [new() { Id="example_bot", TokenEnv=env,
-                    Options=JsonNode.Parse("""{"scopes":[{"chat_id":-12345,"topic_id":null}],"allowed_sender_ids":[1]}""")!.AsObject() }]
+                    Options=JsonNode.Parse("""{"scopes":[{"chat_id":-12345,"topic_id":null}]}""")!.AsObject() }]
             };
             var trap = new OutboundTrap();
             await using var app = GatewayApp.Build(config, services => services.AddSingleton(_ => new HttpClient(trap)));

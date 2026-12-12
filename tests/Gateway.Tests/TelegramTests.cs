@@ -10,7 +10,7 @@ public sealed class TelegramTests
     private static BotConfig Bot(string tokenEnv = "TGNET_UNUSED") => new()
     {
         Id = "test", TokenEnv = tokenEnv,
-        Options = JsonNode.Parse("""{"username":"@Sample_Bot","api_base":"http://127.0.0.1:1","scopes":[{"chat_id":-123,"topic_id":7}],"allowed_sender_ids":[41]}""")!.AsObject()
+        Options = JsonNode.Parse("""{"username":"@Sample_Bot","api_base":"http://127.0.0.1:1","scopes":[{"chat_id":-123,"topic_id":7}]}""")!.AsObject()
     };
 
     private static JsonObject Update(int id, string text = "@SAMPLE_BOT hi")
@@ -74,15 +74,16 @@ public sealed class TelegramTests
     [InlineData("sender_business_bot")]
     [InlineData("guest_query_id")]
     [InlineData("via_bot")]
-    public void IndirectSenderIsNotRouted(string property)
+    public void IndirectSenderIsRoutedButNotDirectUserIdentity(string property)
     {
         var item = Update(1);
         item["message"]![property] = new JsonObject();
-        Assert.Empty(One(Bot(), item).Events);
+        var ev = Assert.Single(One(Bot(), item).Events);
+        Assert.Equal("telegram", (string?)ev["data"]!["provenance"]);
     }
 
     [Fact]
-    public void ExactTopicSenderAndEnvelopeIdentityAreRecheckedForReplies()
+    public void ExactTopicAndEnvelopeIdentityAreRecheckedForReplies()
     {
         var bot = Bot();
         var ev = Assert.Single(One(bot, Update(1)).Events);
@@ -90,23 +91,30 @@ public sealed class TelegramTests
         ev["data"]!["topic_id"] = 8;
         Assert.False(TelegramIngress.CanReply(bot, ev));
         ev["data"]!["topic_id"] = 7;
-        bot.Options["allowed_sender_ids"] = new JsonArray(42);
-        Assert.False(TelegramIngress.CanReply(bot, ev));
-        Assert.Empty(One(bot, Update(1)).Events);
+        ev["data"]!["sender_id"] = 42L;
+        Assert.True(TelegramIngress.CanReply(bot, ev));
         bot.Options.Remove("scopes");
-        bot.Options["allowed_sender_ids"] = new JsonArray(41);
         Assert.Empty(One(bot, Update(1)).Events);
     }
 
     [Fact]
-    public void MalformedOrDuplicateUpdateInvalidatesWholeBatch()
+    public void MalformedPayloadSkipsOneRecordButBadHeadersInvalidateTheBatch()
     {
         var broken = Update(3);
         broken["message"]!["date"] = false;
-        Assert.Throws<InvalidDataException>(() =>
-            TelegramIngress.Normalize(Bot(), new JsonArray(Update(2), broken), 0, (_, _, _) => false));
+        var validLater = Update(4);
+        validLater["message"]!["message_id"] = 20;
+        var result = TelegramIngress.Normalize(Bot(), new JsonArray(Update(2), broken, validLater), 0, (_, _, _) => false);
+        Assert.Equal(5L, result.NextOffset);
+        Assert.Equal(3L, Assert.Single(result.RejectedUpdateIds));
+        Assert.Equal(2, result.Events.Count);
+        Assert.Equal(20L, (long?)result.Events[1]["data"]!["message_id"]);
         Assert.Throws<InvalidDataException>(() =>
             TelegramIngress.Normalize(Bot(), new JsonArray(Update(2), Update(2)), 0, (_, _, _) => false));
+        var invalidHeader = Update(3);
+        invalidHeader["update_id"] = "not-a-number";
+        Assert.Throws<InvalidDataException>(() =>
+            TelegramIngress.Normalize(Bot(), new JsonArray(Update(2), invalidHeader), 0, (_, _, _) => false));
     }
 
     [Fact]

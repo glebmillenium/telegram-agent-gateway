@@ -58,7 +58,9 @@ public sealed class ReplyApiTests
                     } } } : Array.Empty<object>();
                     break;
                 case "sendMessage":
-                    Sends.Enqueue(data!);
+                    Assert.False(data!.ContainsKey("protect_content"));
+                    Assert.False(data.ContainsKey("link_preview_options"));
+                    Sends.Enqueue(data);
                     await Task.Delay(30, ct);
                     if (LoseReceipt) throw new HttpRequestException("fixture lost response");
                     result = new { chat=new { id=-12345 }, message_thread_id=(long?)data!["message_thread_id"], message_id=1000+Sends.Count,
@@ -99,7 +101,7 @@ public sealed class ReplyApiTests
                     {
                         ["url"]="https://example.com/fixture", ["bearer_env"]=stem+"_OTHER", ["accept_status"]="200"
                     } }] : [], Options=JsonNode.Parse("""
-                    {"username":"fixture_bot","scopes":[{"chat_id":-12345,"topic_id":17}],"allowed_sender_ids":[41]}
+                    {"username":"fixture_bot","scopes":[{"chat_id":-12345,"topic_id":17}]}
                     """)!.AsObject() }
             ] };
             if (agent)
@@ -278,7 +280,7 @@ public sealed class ReplyApiTests
         Assert.Equal("sent", (string?)first["status"]);
         Assert.True(JsonNode.DeepEquals(first["receipt"], retry["receipt"]));
         var inbox = (await instance.PostAsync("/mcp", Rpc("get_agent_inbox", new { })))["result"]!["structuredContent"]!["items"]!.AsArray();
-        var delivered = Assert.Single(inbox)!["event"]!;
+        var delivered = Assert.Single(inbox, x => (string?)x?["event"]?["data"]?["agent_message_kind"] == "result")!["event"]!;
         Assert.Equal("result", (string?)delivered["data"]!["agent_message_kind"]);
         Assert.Equal(requestId, (string?)delivered["data"]!["request_event_id"]);
         Assert.Equal(17L, (long)delivered["data"]!["topic_id"]!);

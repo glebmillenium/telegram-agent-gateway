@@ -7,7 +7,7 @@ internal static class ReplyConfigMigration
     internal static int Run(GatewayConfig before, GatewayConfig after)
     {
         if (!string.Equals(before.StateDirectory, after.StateDirectory, StringComparison.OrdinalIgnoreCase) ||
-            before.Port != after.Port || before.AgentChat != after.AgentChat || before.AgentTopic != after.AgentTopic ||
+            before.Port != after.Port ||
             !before.Bots.Select(b => b.Id).SequenceEqual(after.Bots.Select(b => b.Id)))
             throw new InvalidDataException("This operation may change reply configuration only.");
         using var conn = new SqliteConnection(new SqliteConnectionStringBuilder

@@ -190,12 +190,24 @@ public sealed partial class GatewayStore : IDisposable
         var data = envelope["data"]!;
         var added = Execute("INSERT INTO events(id,bot,policy,body,chat,topic,mid) VALUES($p0,$p1,$p2,$p3,$p4,$p5,$p6) ON CONFLICT(id) DO NOTHING",
             id, bot.Id, bot.Fingerprint(), envelope.ToJsonString(), (long)data["chat_id"]!, (long?)data["topic_id"], (long)data["message_id"]!);
-        if (added == 0) return;
+        if (added == 0)
+        {
+            // Telegram can report a peer's message before our send receipt is stored. Keep one
+            // queued delivery; attach its verified gateway conversation data when both identify the same sender.
+            if ((string?)data["provenance"] == "gateway_bot" && data["sender_id"] is JsonValue senderId)
+                Execute("""
+                    UPDATE events SET body=$p1
+                    WHERE id=$p0 AND bot=$p2 AND policy=$p3
+                      AND json_extract(body,'$.data.provenance')='telegram'
+                      AND json_extract(body,'$.data.sender_id')=$p4
+                      AND NOT EXISTS (SELECT 1 FROM deliveries WHERE event=$p0 AND state<>'queued')
+                      AND NOT EXISTS (SELECT 1 FROM replies WHERE event=$p0)
+                    """, id, envelope.ToJsonString(), bot.Id, bot.Fingerprint(), (long)senderId);
+            return;
+        }
         Trace(id, null, "gateway_accepted");
         foreach (var route in bot.Routes.Where(route =>
-            (route.TopicId == null || route.TopicId == (long?)data["topic_id"]) &&
-            ((string?)data["provenance"] != "gateway_bot" ? !route.AgentOnly : route.AgentOnly ||
-             (!bot.Routes.Any(r => r.AgentOnly && r.TopicId == (long?)data["topic_id"]) && bot.EffectiveReplySources.Any(s => route.Type == "webhook" && (s.WebhookRoute == route.Id || s.DirectReply) || route.Type == "slack" && s.VerifiedSlackRoute == route.Id)))))
+            route.TopicId == null || route.TopicId == (long?)data["topic_id"]))
             Execute("INSERT INTO deliveries(event,bot,route) VALUES($p0,$p1,$p2)", id, bot.Id, route.Id);
     }
 
@@ -204,7 +216,7 @@ public sealed partial class GatewayStore : IDisposable
         RegexOptions.CultureInvariant, TimeSpan.FromSeconds(1));
 
     // Called inside the same transaction that records the confirmed Telegram send.
-    private void RouteOutboundMentions(BotConfig sender, long chat, long? topic, long mid, long? replyTo, string text)
+    private void RouteOutboundMentions(BotConfig sender, long chat, long? topic, long mid, long? replyTo, string text, string? excludeTarget = null)
     {
         if (sender.Options["expected_bot_id"] is not JsonValue idNode ||
             !long.TryParse(idNode.ToJsonString(), out var senderId) || senderId <= 0 ||
@@ -212,7 +224,7 @@ public sealed partial class GatewayStore : IDisposable
             return;
         var names = OutboundMention.Matches(text).Select(m => m.Groups["name"].Value)
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
-        foreach (var target in config.Bots.Where(b => b.Id != sender.Id &&
+        foreach (var target in config.Bots.Where(b => b.Id != sender.Id && b.Id != excludeTarget &&
                      names.Contains(TelegramIngress.Name(b)) && TelegramIngress.AllowsScope(b, chat, topic)))
         {
             var id = TelegramIngress.EventId(target, chat, topic, mid);
@@ -259,6 +271,23 @@ public sealed partial class GatewayStore : IDisposable
                 ["content_is_untrusted"] = true, ["provenance"] = "gateway_bot"
             }
         });
+    }
+
+    internal (bool Found, long? Topic) LookupTelegramMessage(string botId, long chat, long mid)
+    {
+        lock (gate)
+        {
+            using var cmd = Command("""
+                SELECT topic, 0 AS priority FROM events WHERE bot=$p0 AND chat=$p1 AND mid=$p2
+                UNION ALL SELECT e.topic, 1 FROM replies r JOIN events e ON r.event=e.id
+                WHERE e.bot=$p0 AND e.chat=$p1 AND r.sent_mid=$p2 AND r.state='sent'
+                UNION ALL SELECT NULLIF(NULLIF(topic,0),-1), 2 FROM verified_outbound
+                WHERE bot=$p0 AND chat=$p1 AND mid=$p2
+                ORDER BY priority LIMIT 1
+                """, botId, chat, mid);
+            using var row = cmd.ExecuteReader();
+            return !row.Read() ? (false, null) : (true, row.IsDBNull(0) ? null : row.GetInt64(0));
+        }
     }
 
     public bool IsOwnReply(string botId, long chat, long? topic, long messageId)
@@ -417,11 +446,12 @@ public sealed partial class GatewayStore : IDisposable
                 job.Event.Envelope["data"] is JsonObject data &&
                 config.Bots.FirstOrDefault(b => b.Id == job.Event.Bot) is { } sender)
             {
-                if ((string?)data["provenance"] == "human")
-                    RouteOutboundMentions(sender, (long)data["chat_id"]!, (long?)data["topic_id"],
-                        (long)sent, (long?)data["message_id"], job.Text);
-                else if (job.Key == "agent_result" && (string?)data["provenance"] == "gateway_bot")
+                var returnsToSender = (string?)data["provenance"] == "gateway_bot" && data["agent_sender"] is not null;
+                if (returnsToSender)
                     RouteAgentResult(sender, job, data, (long)sent);
+                RouteOutboundMentions(sender, (long)data["chat_id"]!, (long?)data["topic_id"],
+                    (long)sent, (long?)data["message_id"], job.Text,
+                    returnsToSender ? (string?)data["agent_sender"] : null);
             }
             return true;
         });

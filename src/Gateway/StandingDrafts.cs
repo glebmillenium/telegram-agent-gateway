@@ -123,10 +123,26 @@ internal sealed class StandingDraftService(GatewayStore store, TelegramTransport
         {
             JsonObject? receipt = null;
             var state = "unknown";
-            try { receipt = await telegram.SendStandingAsync(bot,source,draft.Chat,draft.Topic,draft.Text,ct); state="sent"; }
-            catch (TelegramRejectedException) { state="failed"; }
-            catch (TelegramUncertainException) { }
-            catch (OperationCanceledException) { }
+            for (var attempt = 1; attempt <= 3; attempt++)
+            {
+                state = "unknown";
+                try { receipt = await telegram.SendStandingAsync(bot,source,draft.Chat,draft.Topic,draft.Text,ct); state="sent"; }
+                catch (TelegramRejectedException ex)
+                {
+                    state = "failed";
+                    var pause = Math.Max(1, ex.RetryAfter ?? attempt);
+                    // Delay only this request, not the queue. An ambiguous post is never retried.
+                    if (attempt < 3 && (ex.SafeToRetry || ex.Code == 429) && pause <= 5)
+                    {
+                        try { await Task.Delay(TimeSpan.FromSeconds(pause), ct); }
+                        catch (OperationCanceledException) { break; }
+                        continue;
+                    }
+                }
+                catch (TelegramUncertainException) { }
+                catch (OperationCanceledException) { }
+                break;
+            }
             if (receipt is not null) receipt["operation_id"] = draft.Id;
             store.FinishStanding(bot,source,draft,state,receipt);
         }

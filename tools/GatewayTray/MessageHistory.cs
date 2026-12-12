@@ -3,7 +3,8 @@ using Microsoft.Data.Sqlite;
 namespace GatewayTray;
 
 internal sealed record HistoryRow(long At, string Direction, string Bot, string From, string To,
-    long Chat, long? Topic, long? MessageId, string Text, string State, string Attachments);
+    long Chat, long? Topic, long? MessageId, long? ReplyToId, string Text, string State, string Attachments,
+    string Attention, int? Attempts, string Kind);
 
 internal static class MessageHistory
 {
@@ -11,7 +12,7 @@ internal static class MessageHistory
 
     // The operational journal already contains the message bodies and receipts.
     // Open read-only, without touching delivery state or making another copy of content.
-    internal static IReadOnlyList<HistoryRow> Read(string path, string bot, string direction, int page, CancellationToken ct)
+    internal static IReadOnlyList<HistoryRow> Read(string path, string bot, string direction, bool errorsOnly, int page, CancellationToken ct)
     {
         if (!File.Exists(path)) return [];
         using var db = new SqliteConnection(new SqliteConnectionStringBuilder
@@ -34,23 +35,39 @@ internal static class MessageHistory
                     COALESCE(json_extract(e.body,'$.data.agent_sender'),json_extract(e.body,'$.data.sender_bot'),
                         CAST(json_extract(e.body,'$.data.sender_id') AS TEXT),'') AS origin,
                     e.bot AS destination,e.chat,e.topic,e.mid AS message_id,
-                    COALESCE(json_extract(e.body,'$.data.text'),'') AS body,
+                    json_extract(e.body,'$.data.reply_to_message_id') AS reply_to_id,
+                    CASE json_extract(e.body,'$.type')
+                        WHEN 'telegram.message.reaction' THEN
+                            'Было: '||COALESCE((SELECT group_concat(COALESCE(json_extract(value,'$.emoji'),json_extract(value,'$.type')), ', ')
+                                FROM json_each(e.body,'$.data.old_reaction')), '—')
+                            ||' · Стало: '||COALESCE((SELECT group_concat(COALESCE(json_extract(value,'$.emoji'),json_extract(value,'$.type')), ', ')
+                                FROM json_each(e.body,'$.data.new_reaction')), '—')
+                        WHEN 'telegram.message.reaction_count' THEN
+                            COALESCE((SELECT group_concat(COALESCE(json_extract(value,'$.type.emoji'),json_extract(value,'$.type.type'))
+                                ||' × '||json_extract(value,'$.total_count'), ', ') FROM json_each(e.body,'$.data.reactions')), '—')
+                        ELSE COALESCE(json_extract(e.body,'$.data.text'),'') END AS body,
                     COALESCE((SELECT group_concat(route||': '||state||coalesce(' ('||error||')',''),'; ')
                         FROM (SELECT route,state,error FROM deliveries WHERE event=e.id ORDER BY route)), 'accepted') AS state,
+                    CASE WHEN EXISTS(SELECT 1 FROM deliveries WHERE event=e.id AND state IN ('rejected','failed','revoked','attention')) THEN 'error'
+                         WHEN EXISTS(SELECT 1 FROM deliveries WHERE event=e.id AND state='unknown') THEN 'unknown'
+                         ELSE '' END AS attention,
+                    COALESCE((SELECT MAX(attempts) FROM deliveries WHERE event=e.id),0) AS attempts,
                     COALESCE((SELECT group_concat(
                         COALESCE(json_extract(value,'$.file_name'),json_extract(value,'$.kind'),'file')||
                         COALESCE(' / '||json_extract(value,'$.mime_type'),'')||
                         COALESCE(' / '||json_extract(value,'$.file_size')||' B','')||
                         COALESCE(' / ID: '||json_extract(value,'$.file_id'),''), char(10))
                         FROM json_each(e.body,'$.data.attachments')),'') AS attachments,
-                    e.id AS stable_id
+                    COALESCE(json_extract(e.body,'$.type'),'') AS kind,e.id AS stable_id
                 FROM received a JOIN events e ON e.id=a.event
                 WHERE ($bot='' OR e.bot=$bot) AND ($dir='' OR $dir='in')
                 UNION ALL
                 SELECT a.at,'out',e.bot,e.bot,
                     COALESCE(json_extract(e.body,'$.data.agent_sender'),json_extract(e.body,'$.data.sender_bot'),
                         CAST(json_extract(e.body,'$.data.sender_id') AS TEXT),''),
-                    e.chat,e.topic,r.sent_mid,r.text,r.state||coalesce(' ('||r.error||')',''),'',
+                    e.chat,e.topic,r.sent_mid,e.mid,r.text,r.state||coalesce(' ('||r.error||')',''),
+                    CASE WHEN r.state IN ('rejected','failed','revoked','attention') THEN 'error'
+                         WHEN r.state='unknown' THEN 'unknown' ELSE '' END,r.attempts,'','',
                     json_array(r.event,r.source,r.key)
                 FROM reply_times a JOIN replies r ON r.event=a.event AND r.source=a.actor
                 JOIN events e ON e.id=r.event
@@ -60,16 +77,21 @@ internal static class MessageHistory
                     CASE WHEN d.source='agent_channel' AND substr(d.text,1,6)='Для @' AND instr(d.text,char(10))>7
                          THEN substr(d.text,5,instr(d.text,char(10))-6) ELSE 'Telegram' END,
                     d.chat,CASE WHEN d.topic>0 THEN d.topic END,
-                    json_extract(d.receipt,'$.message_id'),d.text,d.state,'',d.id
+                    json_extract(d.receipt,'$.message_id'),NULL,d.text,
+                    CASE WHEN d.state='failed' THEN 'failed (telegram_send_rejected)' ELSE d.state END,
+                    CASE WHEN d.state IN ('rejected','failed','revoked','attention') THEN 'error'
+                         WHEN d.state='unknown' THEN 'unknown' ELSE '' END,NULL,'','',d.id
                 FROM standing_drafts d
                 WHERE d.started >= $cut AND ($bot='' OR d.bot=$bot) AND ($dir='' OR $dir='out')
             )
-            SELECT at,direction,bot,origin,destination,chat,topic,message_id,body,state,attachments
-            FROM history ORDER BY at DESC,direction,stable_id LIMIT $limit OFFSET $offset
+            SELECT at,direction,bot,origin,destination,chat,topic,message_id,reply_to_id,body,state,attachments,attention,attempts,kind
+            FROM history WHERE $errors=0 OR attention<>''
+            ORDER BY at DESC,direction,stable_id LIMIT $limit OFFSET $offset
             """;
         cmd.Parameters.AddWithValue("$cut", DateTimeOffset.UtcNow.AddDays(-30).ToUnixTimeSeconds());
         cmd.Parameters.AddWithValue("$bot", bot);
         cmd.Parameters.AddWithValue("$dir", direction);
+        cmd.Parameters.AddWithValue("$errors", errorsOnly ? 1 : 0);
         cmd.Parameters.AddWithValue("$limit", PageSize + 1);
         cmd.Parameters.AddWithValue("$offset", checked(page * PageSize));
         using var row = cmd.ExecuteReader();
@@ -79,7 +101,9 @@ internal static class MessageHistory
             ct.ThrowIfCancellationRequested();
             result.Add(new(row.GetInt64(0), row.GetString(1), row.GetString(2), row.GetString(3),
                 row.GetString(4), row.GetInt64(5), row.IsDBNull(6) ? null : row.GetInt64(6),
-                row.IsDBNull(7) ? null : row.GetInt64(7), row.GetString(8), row.GetString(9), row.GetString(10)));
+                row.IsDBNull(7) ? null : row.GetInt64(7), row.IsDBNull(8) ? null : row.GetInt64(8),
+                row.GetString(9), row.GetString(10), row.GetString(11), row.GetString(12),
+                row.IsDBNull(13) ? null : row.GetInt32(13), row.GetString(14)));
         }
         return result;
     }

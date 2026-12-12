@@ -19,7 +19,7 @@ public sealed class OutboundMentionTests
     [Theory]
     [InlineData("sent", "human", true)]
     [InlineData("unknown", "human", false)]
-    [InlineData("sent", "gateway_bot", false)]
+    [InlineData("sent", "gateway_bot", true)]
     public void ConfirmedHumanReplyRoutesMentionsExactlyOnce(string state, string provenance, bool expected)
     {
         const long chat = -12345, topic = 159, original = 815, result = 816;
@@ -114,7 +114,13 @@ public sealed class OutboundMentionTests
             }
             else Assert.Null(store.Event(resultId));
             Assert.Null(store.ClaimDelivery(kira.Id, slack));
-            Assert.Null(store.ClaimDelivery(other.Id, slack));
+            if (expected && explicitMention)
+            {
+                var otherNotice = Assert.IsType<DeliveryJob>(store.ClaimDelivery(other.Id, slack));
+                Assert.Equal("other", (string?)otherNotice.Event.Envelope["data"]!["agent_recipient"]);
+                Assert.Null(store.ClaimDelivery(other.Id, slack));
+            }
+            else Assert.Null(store.ClaimDelivery(other.Id, slack));
         }
         finally { dir.Delete(true); }
     }

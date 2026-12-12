@@ -51,7 +51,7 @@ public sealed class RoutingTests
         {
             Id = "fixture", TokenEnv = "TGNET_UNUSED_FIXTURE_BOT", Routes = routes.ToList(),
             Options = JsonNode.Parse("""
-                {"username":"fixture_bot","scopes":[{"chat_id":-1901,"topic_id":7}],"allowed_sender_ids":[42]}
+                {"username":"fixture_bot","scopes":[{"chat_id":-1901,"topic_id":7}]}
                 """)!.AsObject()
         };
         return new GatewayConfig { Bots = [bot], StateDirectory = state.Path, Port = 18876 };
@@ -66,7 +66,7 @@ public sealed class RoutingTests
             {
                 ["message_id"] = 51, ["date"] = 1710000000,
                 ["message_thread_id"] = scope["topic_id"]!.DeepClone(),
-                ["from"] = new JsonObject { ["id"] = bot.Options["allowed_sender_ids"]![0]!.DeepClone(), ["is_bot"] = false },
+                ["from"] = new JsonObject { ["id"] = 42L, ["is_bot"] = false },
                 ["chat"] = new JsonObject { ["id"] = scope["chat_id"]!.DeepClone(), ["type"] = "supergroup" },
                 ["text"] = $"@{bot.Options["username"]} входящее сообщение"
             }
