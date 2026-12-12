@@ -6,8 +6,8 @@ namespace TelegramGateway;
 
 public sealed partial class TelegramTransport
 {
-    internal async Task<JsonObject> SendDocumentAsync(BotConfig bot, DocumentDestination destination, string filename,
-        string caption, Stream content, CancellationToken ct)
+    internal async Task<JsonObject> SendVisualFileAsync(BotConfig bot, DocumentDestination destination, string filename,
+        string caption, Stream content, VisualFileFormat format, CancellationToken ct)
     {
         if (!TelegramIngress.AllowsScope(bot,destination.Chat,destination.Topic) ||
             !DocumentUploads.SafeFileName(filename))
@@ -24,17 +24,17 @@ public sealed partial class TelegramTransport
             }.ToJsonString()),"reply_parameters");
         if (caption.Length > 0) form.Add(new StringContent(caption),"caption");
         using var part = new StreamContent(content);
-        part.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
-        form.Add(part,"document",filename);
+        part.Headers.ContentType = new MediaTypeHeaderValue(format.ContentType);
+        form.Add(part,format.Field,filename);
 
-        var result = await RequestAsync(endpoint,"sendDocument",form,180,ct,mutatesTelegram:true,hasReply:destination.Parent is not null);
+        var result = await RequestAsync(endpoint,format.Method,form,180,ct,mutatesTelegram:true,hasReply:destination.Parent is not null);
         try
         {
             var mid = TelegramIngress.Number(result["message_id"],1,int.MaxValue);
             var actualChat = TelegramIngress.Number(result["chat"]?["id"],-TelegramIngress.MaxId,-1);
             long? actualTopic = result["message_thread_id"] is { } found ? TelegramIngress.Number(found,1,int.MaxValue) : null;
             bool topicMatches = actualTopic == destination.Topic || (destination.Topic is null && actualTopic == 1);
-            if (actualChat != destination.Chat || !topicMatches || result["document"] is not JsonObject document ||
+            if (actualChat != destination.Chat || !topicMatches || result[format.Field] is not JsonObject document ||
                 document["file_id"] is not JsonValue idNode || !idNode.TryGetValue<string>(out var fileId) ||
                 !TelegramAttachments.IsFileId(fileId) ||
                 destination.Parent is { } replyParent &&

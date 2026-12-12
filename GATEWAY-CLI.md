@@ -47,6 +47,25 @@ A repeated request ID with the same bytes and fields reuses its stored status or
 
 The agent inbox returns the latest 2,000 addressed events by default. A direct MCP/RPC caller may supply an integer `limit` from 1 to 2000; the CLI inbox still takes no stdin.
 
+## Send an emoji, sticker or GIF as a reply
+
+Use `reply_visual` with the exact original routed `event_id` and a unique `request_id`. The chat and topic come from the original event, not the caller. This creates a separate Telegram reply and never changes the 👀 delivery reaction.
+
+```powershell
+'{"kind":"emoji","event_id":"bot:kira_gateway_bot:tg--12345-17-81","request_id":"visual-001","emoji":"👍"}' |
+  .\publish\Gateway.exe call kira reply_visual
+'{"kind":"sticker","event_id":"bot:kira_gateway_bot:tg--12345-17-81","request_id":"visual-002","input_path":"D:/Assets/approved.webp"}' |
+  .\publish\Gateway.exe call kira reply_visual
+'{"kind":"gif","event_id":"bot:kira_gateway_bot:tg--12345-17-81","request_id":"visual-003","input_path":"D:/Assets/approved.gif"}' |
+  .\publish\Gateway.exe call kira reply_visual
+```
+
+- `emoji` sends the supplied emoji as native text via Telegram `sendMessage`. It does not call `setMessageReaction`.
+- `sticker` uses `sendSticker`: static WebP (up to 512 KiB), animated TGS (up to 64 KiB), or silent VP9 WebM (up to 256 KiB). Do not send a caption with a sticker.
+- `gif` uses `sendAnimation`: GIF or silent H.264 MP4, up to 50 MiB, with an optional caption of up to 1,024 Unicode characters. Telegram applies its usual image, codec and animation checks.
+
+The local HTTP endpoint is `POST /local/visual-reply`: bearer-auth JSON for emoji, or multipart with the file part named `document` for sticker/GIF. Only the CLI reads `input_path`; the server accepts bytes and a basename, not file paths, URLs or Telegram file IDs. Use the existing `get_document_status` or `POST /local/document-status` to check the stored receipt by request ID. Same ID and identical input replay the same result; a changed payload conflicts. If the original disappeared, the send fails with `telegram_reply_parent_missing` in history rather than posting in the topic as a new message.
+
 ## Download an incoming attachment
 
 An addressed Telegram message can include a caption and files. Reply to the bot or mention it in the caption, as with ordinary messages. Incoming files appear in `data.attachments` with a zero-based `index`, `kind`, and any filename, MIME type or size available from Telegram. A plain text event is unchanged.

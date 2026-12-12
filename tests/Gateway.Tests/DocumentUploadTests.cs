@@ -63,20 +63,94 @@ public sealed class DocumentUploadTests
         Assert.Equal(2,fixture.Transport.Uploads.Count);
     }
 
-    private sealed record Upload(string Filename, byte[] Bytes, long ChatId, int? TopicId, long? ParentId, string? Caption);
+    [Theory]
+    [InlineData("sticker","sample.webp","sendSticker")]
+    [InlineData("sticker","sample.tgs","sendSticker")]
+    [InlineData("sticker","sample.webm","sendSticker")]
+    [InlineData("gif","sample.gif","sendAnimation")]
+    [InlineData("gif","sample.mp4","sendAnimation")]
+    public async Task VisualFilesUseNativeMethodAndDoNotResend(string kind,string filename,string method)
+    {
+        await using var fixture = new Fixture();
+        await fixture.StartAsync();
+        var caption = kind=="gif" ? "animation caption" : null;
+        using var first = await fixture.Post([1,2,3],"visual",eventId:EventId,kind:kind,filename:filename,caption:caption);
+        Assert.True(first.IsSuccessStatusCode,await first.Content.ReadAsStringAsync());
+        var answer = (await first.Content.ReadFromJsonAsync<JsonObject>())!;
+        Assert.Equal("sent",(string?)answer["status"]);
+        Assert.Equal(kind,(string?)answer["kind"]);
+        var outbound = Assert.Single(fixture.Transport.Uploads);
+        Assert.Equal(method,outbound.Method);
+        Assert.Equal(filename,outbound.Filename);
+        Assert.Equal(caption,outbound.Caption);
+        Assert.Equal(Topic,outbound.TopicId);
+        Assert.Equal(81L,outbound.ParentId);
+        using var replay = await fixture.Post([1,2,3],"visual",eventId:EventId,kind:kind,filename:filename,caption:caption);
+        Assert.True(JsonNode.DeepEquals(answer,await replay.Content.ReadFromJsonAsync<JsonObject>()));
+        Assert.Single(fixture.Transport.Uploads);
+        Assert.Empty(fixture.Transport.Messages);
+    }
+
+    [Fact]
+    public async Task EmojiIsATextReplyAndOnlyUsesAnAuthorizedOriginal()
+    {
+        await using var fixture = new Fixture();
+        await fixture.StartAsync();
+        using var missing = await fixture.PostEmoji("not-authorized","👍",eventId:EventId+"0");
+        Assert.Equal(HttpStatusCode.NotFound,missing.StatusCode);
+        Assert.Empty(fixture.Transport.Messages);
+        using var first = await fixture.PostEmoji("emoji-1","👍");
+        var answer = (await first.Content.ReadFromJsonAsync<JsonObject>())!;
+        Assert.Equal("sent",(string?)answer["status"]);
+        Assert.Equal("emoji",(string?)answer["kind"]);
+        var payload = Assert.Single(fixture.Transport.Messages);
+        Assert.Equal("👍",(string?)payload["text"]);
+        Assert.Equal(Topic,(int)payload["message_thread_id"]!);
+        Assert.Equal(81L,(long)payload["reply_parameters"]!["message_id"]!);
+        Assert.False((bool)payload["reply_parameters"]!["allow_sending_without_reply"]!);
+        using var replay = await fixture.PostEmoji("emoji-1","👍");
+        Assert.True(JsonNode.DeepEquals(answer,await replay.Content.ReadFromJsonAsync<JsonObject>()));
+        Assert.Single(fixture.Transport.Messages);
+        Assert.Empty(fixture.Transport.Uploads);
+    }
+
+    [Fact]
+    public async Task DeletedOriginalFailsAndIsReplayedAsFailure()
+    {
+        await using var fixture = new Fixture();
+        await fixture.StartAsync();
+        fixture.Transport.RejectReplyParent = true;
+        using var first = await fixture.Post([1,2,3],"rejected",eventId:EventId,kind:"sticker",filename:"x.webp");
+        var failed = (await first.Content.ReadFromJsonAsync<JsonObject>())!;
+        Assert.Equal("failed",(string?)failed["status"]);
+        Assert.Equal("telegram_reply_parent_missing",(string?)failed["error"]);
+        Assert.Null(failed["receipt"]);
+        using var replay = await fixture.Post([1,2,3],"rejected",eventId:EventId,kind:"sticker",filename:"x.webp");
+        Assert.True(JsonNode.DeepEquals(failed,await replay.Content.ReadFromJsonAsync<JsonObject>()));
+        Assert.Single(fixture.Transport.Uploads);
+        fixture.Transport.RejectReplyParent = false;
+        using var next = await fixture.Post([1,2,3],"next",eventId:EventId,kind:"gif",filename:"x.gif");
+        Assert.Equal("sent",(string?)(await next.Content.ReadFromJsonAsync<JsonObject>())?["status"]);
+    }
+
+    private sealed record Upload(string Method, string Filename, byte[] Bytes, long ChatId, int? TopicId, long? ParentId, string? Caption);
 
     private sealed class TelegramFixture : HttpMessageHandler
     {
         internal readonly ConcurrentQueue<Upload> Uploads = new();
+        internal readonly ConcurrentQueue<JsonObject> Messages = new();
         internal bool LoseReceipt { get; set; }
+        internal bool RejectReplyParent { get; set; }
         private int lastId = 2000;
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request,CancellationToken ct)
         {
             var uri = request.RequestUri!;
             Assert.Equal("https://api.telegram.org",uri.GetLeftPart(UriPartial.Authority));
-            if (uri.Segments.Last() == "sendDocument")
+            var method = uri.Segments.Last();
+            if (method is "sendDocument" or "sendSticker" or "sendAnimation")
             {
+                var field = method switch { "sendSticker" => "sticker", "sendAnimation" => "animation", _ => "document" };
                 var fields = Assert.IsType<MultipartFormDataContent>(request.Content)
                     .ToDictionary(part => part.Headers.ContentDisposition!.Name!.Trim('"'));
                 async Task<string?> Field(string key) =>
@@ -87,17 +161,24 @@ public sealed class DocumentUploadTests
                 var parent = await Field("reply_parameters") is { } replyJson ? JsonNode.Parse(replyJson) : null;
                 long? parentId = (long?)parent?["message_id"];
                 if (parent is not null) Assert.False((bool)parent["allow_sending_without_reply"]!);
-                var document = fields["document"];
-                Uploads.Enqueue(new(document.Headers.ContentDisposition!.FileNameStar!,await document.ReadAsByteArrayAsync(ct),
+                var document = fields[field];
+                Uploads.Enqueue(new(method,document.Headers.ContentDisposition!.FileNameStar!,await document.ReadAsByteArrayAsync(ct),
                     chat,topic,parentId,await Field("caption")));
                 if (LoseReceipt) throw new HttpRequestException("fixture lost document response");
-                var receipt = new { chat=new { id=chat }, message_thread_id=topic, message_id=Interlocked.Increment(ref lastId),
-                    reply_to_message=parentId.HasValue ? new { message_id=parentId.Value } : null,
-                    document=new { file_id="fixture_document" } };
-                return Respond(receipt);
+                if (RejectReplyParent)
+                    return new(HttpStatusCode.BadRequest) { Content=JsonContent.Create(new
+                        { ok=false,error_code=400,description="Bad Request: message to be replied not found" }) };
+                return Respond(new JsonObject
+                {
+                    ["chat"]=new JsonObject { ["id"]=chat }, ["message_thread_id"]=topic,
+                    ["message_id"]=Interlocked.Increment(ref lastId),
+                    ["reply_to_message"]=parentId is { } p ? new JsonObject { ["message_id"]=p } : null,
+                    [field]=new JsonObject { ["file_id"]="fixture_document" }
+                });
             }
             var input = await request.Content!.ReadFromJsonAsync<JsonObject>(ct);
-            object result = uri.Segments.Last() switch
+            if (method == "sendMessage") Messages.Enqueue(input!);
+            object result = method switch
             {
                 "getMe" => new { id=551,is_bot=true,username="document_bot" },
                 "getWebhookInfo" => new { url="" },
@@ -109,6 +190,8 @@ public sealed class DocumentUploadTests
                     from=new { id=41,is_bot=false },message_thread_id=Topic,text="@document_bot fixture"
                 } } },
                 "getUpdates" => Array.Empty<object>(),
+                "sendMessage" => new { chat=new { id=Chat }, message_thread_id=(long?)input!["message_thread_id"],
+                    message_id=Interlocked.Increment(ref lastId),reply_to_message=new { message_id=(long)input["reply_parameters"]!["message_id"]! } },
                 _ => throw new InvalidOperationException("Unexpected Telegram call")
             };
             return Respond(result);
@@ -150,18 +233,28 @@ public sealed class DocumentUploadTests
             while (store.Event(EventId) is null) await Task.Delay(20,timeout.Token);
         }
 
-        public async Task<HttpResponseMessage> Post(byte[] contents,string id,string? eventId = null,long? chat = null,int? topic = null)
+        public async Task<HttpResponseMessage> Post(byte[] contents,string id,string? eventId = null,long? chat = null,int? topic = null,
+            string? kind = null,string filename = "test-отчёт.bin",string? caption = null)
         {
-            using var request = new HttpRequestMessage(HttpMethod.Post,"/local/document");
+            using var request = new HttpRequestMessage(HttpMethod.Post,kind is null ? "/local/document" : "/local/visual-reply");
             request.Headers.Authorization = new AuthenticationHeaderValue("Bearer",credential);
             using var body = new MultipartFormDataContent();
             body.Add(new StringContent(id),"request_id");
             if (eventId is not null) body.Add(new StringContent(eventId),"event_id");
             if (chat.HasValue) body.Add(new StringContent(chat.Value.ToString(System.Globalization.CultureInfo.InvariantCulture)),"chat_id");
             if (topic.HasValue) body.Add(new StringContent(topic.Value.ToString(System.Globalization.CultureInfo.InvariantCulture)),"topic_id");
-            body.Add(new StringContent("fixture caption"),"caption");
-            body.Add(new ByteArrayContent(contents),"document","test-отчёт.bin");
+            if (kind is not null) body.Add(new StringContent(kind),"kind");
+            if (kind is null || caption is not null) body.Add(new StringContent(caption ?? "fixture caption"),"caption");
+            body.Add(new ByteArrayContent(contents),"document",filename);
             request.Content = body;
+            return await client.SendAsync(request);
+        }
+
+        public async Task<HttpResponseMessage> PostEmoji(string id,string emoji,string eventId = EventId)
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Post,"/local/visual-reply");
+            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer",credential);
+            request.Content = JsonContent.Create(new { kind="emoji",request_id=id,event_id=eventId,emoji });
             return await client.SendAsync(request);
         }
 

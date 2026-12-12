@@ -10,7 +10,7 @@ internal static class GatewayCli
     internal static async Task<int> RunAsync(string[] args)
     {
         if (args is not [var bot, var operation] || bot is not ("ada" or "linus" or "alan" or "atlas" or "kira" or "sofi") ||
-            operation is not ("ping" or "get_routed_event" or "reply_to_routed_event" or "get_routed_event_status" or "send_agent_message" or "get_agent_inbox" or "reply_to_agent_event" or "get_agent_event_status" or "send_message" or "get_attachment" or "send_document" or "get_document_status"))
+            operation is not ("ping" or "get_routed_event" or "reply_to_routed_event" or "get_routed_event_status" or "send_agent_message" or "get_agent_inbox" or "reply_to_agent_event" or "get_agent_event_status" or "send_message" or "get_attachment" or "send_document" or "get_document_status" or "reply_visual"))
         {
             Console.Error.WriteLine("Usage: Gateway call <bot> <operation>; arguments JSON on stdin (except ping and get_agent_inbox).");
             return 2;
@@ -22,7 +22,7 @@ internal static class GatewayCli
         try
         {
             Console.InputEncoding = Console.OutputEncoding = new UTF8Encoding(false);
-            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(operation == "send_document" ? 240 : 45));
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(operation is "send_document" or "reply_visual" ? 240 : 45));
             JsonObject fields = new();
             if (operation is not ("ping" or "get_agent_inbox"))
             {
@@ -54,6 +54,7 @@ internal static class GatewayCli
                 {
                     "send_document" => "/local/document",
                     "get_document_status" => "/local/document-status",
+                    "reply_visual" => "/local/visual-reply",
                     "get_attachment" => "/local/attachment",
                     _ => "/mcp"
                 };
@@ -61,7 +62,8 @@ internal static class GatewayCli
                                 var token=Encoding.UTF8.GetString(buffer).TrimStart('\uFEFF');
                 if(bot is "kira" or "sofi") token=(string?)JsonNode.Parse(token)?["bearer"] ?? throw new InvalidDataException();
                 request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
-                request.Content = operation == "send_document" ? OpenDocumentForm(fields) :
+                bool visualFile = operation == "reply_visual" && (string?)fields["kind"] is "sticker" or "gif";
+                request.Content = operation == "send_document" || visualFile ? OpenDocumentForm(fields,visualFile) :
                     new StringContent((route != "/mcp" ? fields : new JsonObject
                 {
                     ["jsonrpc"]="2.0", ["id"]="gateway-local", ["method"]="tools/call",
@@ -86,7 +88,7 @@ internal static class GatewayCli
                     return 0;
                 }
                 var answer = JsonNode.Parse(await response.Content.ReadAsStringAsync(timeout.Token));
-                if (operation is "send_document" or "get_document_status")
+                if (operation is "send_document" or "get_document_status" or "reply_visual")
                 {
                     if (answer is not JsonObject documentResult || documentResult["status"] is null) throw new InvalidDataException();
                     Console.WriteLine(documentResult.ToJsonString());
@@ -107,12 +109,14 @@ internal static class GatewayCli
         }
     }
 
-    private static MultipartFormDataContent OpenDocumentForm(JsonObject fields)
+    private static MultipartFormDataContent OpenDocumentForm(JsonObject fields, bool visual)
     {
         if (fields["input_path"] is not JsonValue path || !path.TryGetValue<string>(out var selected) ||
             !Path.IsPathFullyQualified(selected) || selected.StartsWith(@"\\",StringComparison.Ordinal) ||
-            fields.Any(field => field.Key is not ("input_path" or "request_id" or "event_id" or "chat_id" or "topic_id" or "caption")))
-            throw new InvalidDataException("send_document requires an explicit absolute local input_path.");
+            fields.Any(field => visual
+                ? field.Key is not ("input_path" or "request_id" or "event_id" or "kind" or "caption")
+                : field.Key is not ("input_path" or "request_id" or "event_id" or "chat_id" or "topic_id" or "caption")))
+            throw new InvalidDataException("File sending requires an explicit absolute local input_path.");
         var absolute = Path.GetFullPath(selected);
         var filename = Path.GetFileName(absolute);
         var root = Path.GetPathRoot(absolute)!;
@@ -144,7 +148,8 @@ internal static class GatewayCli
             var file = new StreamContent(input);
             try
             {
-                if (input.Length <= 0 || input.Length > DocumentUploads.MaxDocumentBytes)
+                var format = VisualFileFormat.FromName((string?)fields["kind"] ?? "document",filename,visual);
+                if (input.Length <= 0 || input.Length > format.MaxBytes)
                     throw new InvalidDataException("Invalid document size.");
                 file.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
                 multipart.Add(file,"document",filename);

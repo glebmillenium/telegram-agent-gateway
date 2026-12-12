@@ -193,6 +193,7 @@ public static class GatewayApp
         app.MapPost("/local/attachment", (HttpContext http, GatewayStore store, ReplyService replies) => Call(http, config, store, replies, false));
         app.MapPost("/local/document", (HttpContext http, DocumentUploads documents) => CallDocument(http, config, documents, true));
         app.MapPost("/local/document-status", (HttpContext http, DocumentUploads documents) => CallDocument(http, config, documents, false));
+        app.MapPost("/local/visual-reply", (HttpContext http, DocumentUploads documents) => CallDocument(http, config, documents, true, visual:true));
         return app;
     }
 
@@ -212,13 +213,13 @@ public static class GatewayApp
         throw new ApiError("unauthorized", 401);
     }
 
-    private static async Task<IResult> CallDocument(HttpContext http, GatewayConfig config, DocumentUploads documents, bool send)
+    private static async Task<IResult> CallDocument(HttpContext http, GatewayConfig config, DocumentUploads documents, bool send, bool visual = false)
     {
         try
         {
             var (bot, source) = Identify(http, config);
             var stopping = http.RequestServices.GetRequiredService<IHostApplicationLifetime>().ApplicationStopping;
-            var result = send ? await documents.SendAsync(http,bot,source,stopping) : await documents.StatusAsync(http,bot,source);
+            var result = send ? await documents.SendAsync(http,bot,source,stopping,visual) : await documents.StatusAsync(http,bot,source);
             return Results.Json(result);
         }
         catch (ApiError e) { return Results.Json(new { error=e.Message }, statusCode:e.Status); }

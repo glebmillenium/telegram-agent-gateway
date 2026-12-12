@@ -22,12 +22,17 @@ internal static class MessageHistory
         db.Open();
         using var schema = db.CreateCommand();
         schema.CommandText = "SELECT 1 FROM sqlite_master WHERE type='table' AND name='document_sends'";
-        var documentRows = schema.ExecuteScalar() is null ? "" : """
+        var hasDocuments = schema.ExecuteScalar() is not null;
+        schema.CommandText = "SELECT 1 FROM pragma_table_info('document_sends') WHERE name='media_kind'";
+        var hasVisual = hasDocuments && schema.ExecuteScalar() is not null;
+        var kind = hasVisual ? "d.media_kind" : "'document'";
+        var documentRows = !hasDocuments ? "" : $$"""
                 UNION ALL
                 SELECT d.started,'out',d.bot,d.bot,'Telegram',d.chat,d.topic,d.sent_mid,d.parent,d.caption,
                     d.state||coalesce(' ('||d.error||')',''),
                     CASE WHEN d.state='failed' THEN 'error' WHEN d.state='unknown' THEN 'unknown' ELSE '' END,
-                    1,d.filename||' / '||d.bytes||' B','telegram.document',json_array(d.bot,d.source,d.request)
+                    1,CASE WHEN {{kind}}='emoji' THEN '' ELSE d.filename||' / '||d.bytes||' B' END,
+                    'telegram.'||{{kind}},json_array(d.bot,d.source,d.request)
                 FROM document_sends d
                 WHERE d.started >= $cut AND ($bot='' OR d.bot=$bot) AND ($dir='' OR $dir='out')
             """;

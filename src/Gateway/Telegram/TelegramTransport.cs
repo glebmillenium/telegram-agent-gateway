@@ -240,7 +240,7 @@ public sealed partial class TelegramTransport(HttpClient http)
         { throw new TelegramUncertainException(); }
     }
 
-    public async Task<JsonObject> SendReplyAsync(BotConfig bot, JsonObject ev, string text, CancellationToken ct)
+    public async Task<JsonObject> SendReplyAsync(BotConfig bot, JsonObject ev, string text, CancellationToken ct, bool strictParentReceipt = false)
     {
         if (!TelegramIngress.CanReply(bot, ev)) throw new TelegramRejectedException("Telegram origin no longer authorized.");
         if (text.Length == 0 || text.Contains('\0') || text.EnumerateRunes().Count() > 4000)
@@ -265,9 +265,13 @@ public sealed partial class TelegramTransport(HttpClient http)
             var mid = TelegramIngress.Number(result["message_id"], 1, int.MaxValue);
             long? returnedTopic = result["message_thread_id"] is {} returned ? TelegramIngress.Number(returned, 1, int.MaxValue) : null;
             if (TelegramIngress.Number(result["chat"]?["id"], -TelegramIngress.MaxId, -1) != chatId || (returnedTopic != topicId && !(topicId is null && returnedTopic == 1)) ||
-                result["reply_to_message"] is {} parent && TelegramIngress.Number(parent["message_id"], 1, int.MaxValue) != original)
+                (result["reply_to_message"] is {} parent
+                    ? TelegramIngress.Number(parent["message_id"], 1, int.MaxValue) != original
+                    : strictParentReceipt))
                 throw new TelegramUncertainException();
-            return new JsonObject { ["chat_id"] = chatId, ["topic_id"] = topicId, ["message_id"] = mid };
+            var receipt = new JsonObject { ["chat_id"] = chatId, ["topic_id"] = topicId, ["message_id"] = mid };
+            if (strictParentReceipt) receipt["reply_to_message_id"] = original;
+            return receipt;
         }
         catch (Exception e) when (e is InvalidDataException or InvalidOperationException or FormatException)
         { throw new TelegramUncertainException(); }

@@ -84,12 +84,14 @@ public sealed partial class GatewayStore : IDisposable
                     CREATE TABLE IF NOT EXISTS document_sends(
                         bot TEXT NOT NULL, source TEXT NOT NULL, request TEXT NOT NULL, digest TEXT NOT NULL,
                         chat INTEGER NOT NULL, topic INTEGER, parent INTEGER, event TEXT, filename TEXT NOT NULL,
-                        bytes INTEGER NOT NULL, caption TEXT NOT NULL, state TEXT NOT NULL,
+                        bytes INTEGER NOT NULL, caption TEXT NOT NULL, media_kind TEXT NOT NULL DEFAULT 'document', state TEXT NOT NULL,
                         started INTEGER NOT NULL DEFAULT(unixepoch()), receipt TEXT, error TEXT, sent_mid INTEGER,
                         PRIMARY KEY(bot,source,request));
                     CREATE INDEX IF NOT EXISTS document_sends_by_time ON document_sends(started);
                     """);
                 InitializeDeliveryReactions();
+                if (Scalar("SELECT 1 FROM pragma_table_info('document_sends') WHERE name='media_kind'") is null)
+                    Execute("ALTER TABLE document_sends ADD COLUMN media_kind TEXT NOT NULL DEFAULT 'document'");
                 // An interrupted remote write may already have succeeded. Never replay it automatically.
                 Write(() =>
                 {
