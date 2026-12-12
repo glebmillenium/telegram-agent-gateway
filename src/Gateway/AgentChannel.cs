@@ -142,7 +142,8 @@ internal sealed class AgentChannel(GatewayConfig config, GatewayStore store, Sta
                 ["chat_id"]=chat,["topic_id"]=topic is int thread ? JsonValue.Create((long)thread) : null,["message_id"]=mid,["reply_to_message_id"]=null,
                 ["text"]=text,["sender_id"]=senderId,["sender_bot"]=TelegramIngress.Name(bot),
                 ["agent_sender"]=bot.Id,["agent_recipient"]=target.Id,
-                ["task_id"]=evId,["chain_depth"]=1,["content_is_untrusted"]=true,["provenance"]="gateway_bot"
+                ["task_id"]=evId,["chain_depth"]=1,["content_is_untrusted"]=true,["provenance"]="gateway_bot",
+                ["agent_message_kind"]="request"
             }
         };
         store.AcceptBatch(target,[envelope],0);

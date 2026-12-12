@@ -65,4 +65,57 @@ public sealed class OutboundMentionTests
         }
         finally { dir.Delete(true); }
     }
+
+    [Theory]
+    [InlineData("sent", true, false, true)]
+    [InlineData("sent", true, true, true)]
+    [InlineData("unknown", true, false, false)]
+    [InlineData("sent", false, false, false)]
+    public void DirectAgentReplyNotifiesOnlyItsInitiator(string state, bool validInitiator, bool explicitMention, bool expected)
+    {
+        const long chat = -12345, topic = 159, original = 851, result = 852;
+        const string slack = "slack_route";
+        var sofi = Bot("sofi", 51, chat);
+        var kira = Bot("kira", 52, chat, new RouteConfig { Id = slack, Type = "slack" });
+        var other = Bot("other", 53, chat, new RouteConfig { Id = slack, Type = "slack" });
+        var dir = Directory.CreateTempSubdirectory("gateway-agent-result-");
+        try
+        {
+            using var store = new GatewayStore(new GatewayConfig { StateDirectory = dir.FullName, Bots = [sofi, kira, other] });
+            var requestId = $"bot:sofi_gateway_bot:tg-{chat}-{topic}-{original}";
+            store.AcceptBatch(sofi, [new JsonObject
+            {
+                ["eventId"] = requestId, ["type"] = "telegram.message.created",
+                ["data"] = new JsonObject
+                {
+                    ["chat_id"] = chat, ["topic_id"] = topic, ["message_id"] = original,
+                    ["provenance"] = "gateway_bot", ["agent_message_kind"] = "request",
+                    ["agent_sender"] = "kira", ["agent_recipient"] = "sofi",
+                    ["sender_id"] = validInitiator ? 52L : 99L
+                }
+            }], 1);
+            var text = explicitMention ? "@kira_gateway_bot @other_gateway_bot Done" : "Done";
+            Assert.True(store.ReserveReply(requestId, "source", "agent_result", text));
+            var job = store.ClaimReply(requestId, "source", "agent_result")!;
+            var receipt = state == "sent" ? new JsonObject { ["message_id"] = result } : null;
+            store.FinishReply(job, state, receipt, null);
+            store.FinishReply(job, state, receipt, null);
+
+            var resultId = $"bot:kira_gateway_bot:tg-{chat}-{topic}-{result}";
+            if (expected)
+            {
+                var delivery = Assert.IsType<DeliveryJob>(store.ClaimDelivery(kira.Id, slack));
+                Assert.Equal(resultId, delivery.EventId);
+                var data = delivery.Event.Envelope["data"]!;
+                Assert.Equal("result", (string?)data["agent_message_kind"]);
+                Assert.Equal(requestId, (string?)data["request_event_id"]);
+                Assert.Equal(original, (long)data["reply_to_message_id"]!);
+                Assert.Equal(text, (string?)data["text"]);
+            }
+            else Assert.Null(store.Event(resultId));
+            Assert.Null(store.ClaimDelivery(kira.Id, slack));
+            Assert.Null(store.ClaimDelivery(other.Id, slack));
+        }
+        finally { dir.Delete(true); }
+    }
 }

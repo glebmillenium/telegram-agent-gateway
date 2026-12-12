@@ -230,6 +230,37 @@ public sealed partial class GatewayStore : IDisposable
         }
     }
 
+    // A direct agent request returns one terminal notification to its verified initiator.
+    // Result text cannot add recipients or start another reply chain.
+    private void RouteAgentResult(BotConfig sender, ReplyJob job, JsonObject request, long mid)
+    {
+        if (config.Bots.FirstOrDefault(b => b.Id == (string?)request["agent_sender"]) is not { } target ||
+            target.Id == sender.Id || (string?)request["agent_recipient"] != sender.Id ||
+            sender.Options["expected_bot_id"] is not JsonValue idNode ||
+            !long.TryParse(idNode.ToJsonString(), out var senderId) || senderId <= 0 ||
+            (long?)request["sender_id"] != (long?)target.Options["expected_bot_id"])
+            return;
+        var chat = (long)request["chat_id"]!;
+        var topic = (long?)request["topic_id"];
+        if (!TelegramIngress.AllowsScope(sender, chat, topic) || !TelegramIngress.AllowsScope(target, chat, topic))
+            return;
+
+        var id = TelegramIngress.EventId(target, chat, topic, mid);
+        AcceptEvent(target, new JsonObject
+        {
+            ["eventId"] = id, ["type"] = "telegram.message.created", ["data"] = new JsonObject
+            {
+                ["chat_id"] = chat, ["topic_id"] = topic, ["message_id"] = mid,
+                ["reply_to_message_id"] = (long?)request["message_id"], ["text"] = job.Text,
+                ["sender_id"] = senderId, ["sender_bot"] = TelegramIngress.Name(sender),
+                ["agent_sender"] = sender.Id, ["agent_recipient"] = target.Id,
+                ["task_id"] = (string?)request["task_id"] ?? job.EventId,
+                ["request_event_id"] = job.EventId, ["agent_message_kind"] = "result",
+                ["chain_depth"] = 2, ["content_is_untrusted"] = true, ["provenance"] = "gateway_bot"
+            }
+        });
+    }
+
     public bool IsOwnReply(string botId, long chat, long? topic, long messageId)
     {
         lock (gate) return Scalar("""
@@ -382,12 +413,17 @@ public sealed partial class GatewayStore : IDisposable
                 WHERE event=$p0 AND source=$p1 AND key=$p2 AND state='sending'
                 """, job.EventId, job.Source, job.Key, state, receipt?.ToJsonString(), error, (long?)receipt?["message_id"], delay);
             Trace(job.EventId, job.Source, state == "sent" ? "telegram_confirmed" : "telegram_" + state, error);
-            // An answer to a relayed mention is already the end of that exchange.
             if (finished == 1 && state == "sent" && receipt?["message_id"] is { } sent &&
-                job.Event.Envelope["data"] is JsonObject data && (string?)data["provenance"] == "human" &&
+                job.Event.Envelope["data"] is JsonObject data &&
                 config.Bots.FirstOrDefault(b => b.Id == job.Event.Bot) is { } sender)
-                RouteOutboundMentions(sender, (long)data["chat_id"]!, (long?)data["topic_id"],
-                    (long)sent, (long?)data["message_id"], job.Text);
+            {
+                if ((string?)data["provenance"] == "human")
+                    RouteOutboundMentions(sender, (long)data["chat_id"]!, (long?)data["topic_id"],
+                        (long)sent, (long?)data["message_id"], job.Text);
+                else if (job.Key == "agent_result" && (string?)data["provenance"] == "gateway_bot" &&
+                         (string?)data["agent_message_kind"] == "request")
+                    RouteAgentResult(sender, job, data, (long)sent);
+            }
             return true;
         });
 
@@ -420,13 +456,15 @@ public sealed partial class GatewayStore : IDisposable
             var slack = routes.FirstOrDefault(r => r?["receipt"]?["channel"] != null)?["receipt"];
             var slackRoute = routes.FirstOrDefault(row =>
                 bot?.Routes.Any(route => route.Type == "slack" && route.Id == (string?)row?["destination_id"]) == true);
+            bool isAgentResult = (long?)Scalar("SELECT 1 FROM events WHERE id=$p0 AND json_extract(body,\'$.data.agent_message_kind\')=\'result\'", id) == 1;
             string state = ((string?)slackRoute?["state"]) switch
             {
                 "unknown" => "slack_unknown",
                 "rejected" => "slack_rejected",
                 "queued" => "queued",
                 "delivering" => "posting",
-                _ => slack != null ? "awaiting_dot_reply" : "accepted"
+                _ => isAgentResult && routes.Any(r => (string?)r?["state"] == "delivered") ? "agent_result_delivered" :
+                     slack != null ? "awaiting_dot_reply" : "accepted"
             };
             // Each reply has its own terminal state. The legacy summary describes the most recent one.
             state = ((string?)replies.LastOrDefault()?["state"]) switch

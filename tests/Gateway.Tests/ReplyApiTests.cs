@@ -39,7 +39,7 @@ public sealed class ReplyApiTests
                 case "getMe": result = request.RequestUri.AbsolutePath.Contains("556:TEST", StringComparison.Ordinal) ? new { id=556, is_bot=true, username="target_bot" } : new { id=555, is_bot=true, username="fixture_bot" }; break;
                 case "getWebhookInfo": result = new { url="" }; break;
                 case "getChat": result = new { id=-12345, type="supergroup" }; break;
-                case "getChatMember": result = new { user=new { id=555 }, status="member" }; break;
+                case "getChatMember": result = new { user=new { id=(long)data!["user_id"]! }, status="member" }; break;
                 case "getFile":
                     Assert.Equal("file-fixture", (string?)data!["file_id"]);
                     result = new { file_path = FilePath, file_size = FileBytes.Length };
@@ -62,7 +62,7 @@ public sealed class ReplyApiTests
                     await Task.Delay(30, ct);
                     if (LoseReceipt) throw new HttpRequestException("fixture lost response");
                     result = new { chat=new { id=-12345 }, message_thread_id=(long?)data!["message_thread_id"], message_id=1000+Sends.Count,
-                        reply_to_message=new { message_id=81 } };
+                        reply_to_message=data["reply_parameters"] is { } parent ? new { message_id=(long)parent["message_id"]! } : null };
                     break;
                 default: throw new InvalidOperationException("Unexpected outgoing method");
             }
@@ -107,7 +107,7 @@ public sealed class ReplyApiTests
                 Config.Bots[0].Options["expected_bot_id"] = 555L;
                 Config.Bots[0].Options["scopes"] = JsonNode.Parse("""[{"chat_id":-12345}]""");
                 Environment.SetEnvironmentVariable(stem + "_BOT2", "556:TEST");
-                Config.Bots.Add(new BotConfig { Id="target", TokenEnv=stem + "_BOT2", Options=JsonNode.Parse("""
+                Config.Bots.Add(new BotConfig { Id="target", TokenEnv=stem + "_BOT2", ReplyTokenEnv=stem + "_OTHER", Options=JsonNode.Parse("""
                     {"username":"target_bot","expected_bot_id":556,"scopes":[{"chat_id":-12345}]}
                     """)!.AsObject() });
             }
@@ -262,6 +262,29 @@ public sealed class ReplyApiTests
         var c=(await instance.PostAsync("/mcp",contextual))["result"]!["structuredContent"]!;
         Assert.Equal("sent",(string?)c["status"]);
         Assert.Equal(17,(long)instance.Telegram.Sends.Last()["message_thread_id"]!);
+    }
+
+    [Fact]
+    public async Task DirectAgentResultReturnsToInitiatorWithoutStartingAnotherExchange()
+    {
+        await using var instance = new Instance(directReply:true, agent:true);
+        await instance.StartAsync();
+        var request = Rpc("send_agent_message", new { target="target", request_id="notice", text="test", topic_id=17 });
+        var requested = (await instance.PostAsync("/mcp", request))["result"]!["structuredContent"]!;
+        var requestId = (string)requested["event_id"]!;
+        var reply = Rpc("reply_to_agent_event", new { event_id=requestId, text="done, no mention" });
+        var first = (await instance.PostAsync("/mcp", reply, OtherCredential))["result"]!["structuredContent"]!;
+        var retry = (await instance.PostAsync("/mcp", reply, OtherCredential))["result"]!["structuredContent"]!;
+        Assert.Equal("sent", (string?)first["status"]);
+        Assert.True(JsonNode.DeepEquals(first["receipt"], retry["receipt"]));
+        var inbox = (await instance.PostAsync("/mcp", Rpc("get_agent_inbox", new { })))["result"]!["structuredContent"]!["items"]!.AsArray();
+        var delivered = Assert.Single(inbox)!["event"]!;
+        Assert.Equal("result", (string?)delivered["data"]!["agent_message_kind"]);
+        Assert.Equal(requestId, (string?)delivered["data"]!["request_event_id"]);
+        Assert.Equal(17L, (long)delivered["data"]!["topic_id"]!);
+        var rejected = await instance.PostAsync("/mcp", Rpc("reply_to_agent_event", new { event_id=(string)delivered["eventId"]!, text="do not send" }));
+        Assert.True((bool)rejected["result"]!["isError"]!);
+        Assert.Equal(2, instance.Telegram.Sends.Count);
     }
 
     [Fact]
