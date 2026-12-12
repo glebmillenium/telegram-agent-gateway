@@ -69,6 +69,8 @@ public sealed class AdapterTests
         {
             ["channel"] = "CFIXTURE", ["app_id"] = "AFIXTURE", ["bot_id"] = "BFIXTURE", ["token_env"] = secret.Name
         });
+        context.Event["data"]!["text"] = string.Concat(Enumerable.Repeat("\u0416\uD83D\uDC40<!channel>&", 4000));
+        Assert.True(context.Event.ToJsonString().Length > 40000);
         const string timestamp = "1700000000.000001";
         var posts = 0;
         string? posted = null;
@@ -89,7 +91,11 @@ public sealed class AdapterTests
                     posted = (string)body["text"]!;
                     Assert.DoesNotContain("<!channel>", posted);
                     Assert.True(posted.All(char.IsAscii));
-                    Assert.True(JsonNode.DeepEquals(JsonNode.Parse(posted), context.Event));
+                    Assert.True(JsonNode.DeepEquals(JsonNode.Parse(posted), new JsonObject
+                    {
+                        ["eventId"] = (string?)context.Event["eventId"], ["type"] = "gateway.event.ref.v1"
+                    }));
+                    Assert.True(posted.Length < 150);
                     return Json(new { ok = true, channel = "CFIXTURE", ts = timestamp });
                 case "/api/conversations.history" when uri.Query.Contains("oldest="):
                     return Json(new { ok = true, messages = Array.Empty<object>() });

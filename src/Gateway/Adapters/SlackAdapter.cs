@@ -28,10 +28,11 @@ public sealed class SlackAdapter(HttpClient http) : IRouteAdapter
         if (!Regex.IsMatch(token.Parameter!, @"\Axoxb-[A-Za-z0-9-]+\z"))
             throw new RouteDeliveryException("rejected", "slack_credential_unavailable");
 
-        // The default encoder escapes non-ASCII and <, >, & inside the envelope text.
-        var wireText = context.Event.ToJsonString(new JsonSerializerOptions());
-        if (wireText.Length > 40000)
-            throw new RouteDeliveryException("rejected", "slack_text_too_long");
+        // Slack wakes the consumer; the authenticated local API serves the canonical event.
+        if (context.Event["eventId"] is not JsonValue idNode || !idNode.TryGetValue<string>(out var eventId) ||
+            eventId is null || !Regex.IsMatch(eventId, @"\Abot:[A-Za-z0-9_]{1,64}:tg--?[0-9]{1,20}--?[0-9]{1,20}-[0-9]{1,20}(?:-[ur][A-Za-z0-9]{1,64})?\z"))
+            throw new RouteDeliveryException("rejected", "invalid_slack_event_id");
+        var wireText = new JsonObject { ["eventId"] = eventId, ["type"] = "gateway.event.ref.v1" }.ToJsonString();
         using var deadline = RouteOptions.Deadline(options, 20, ct);
         var cancel = deadline.Token;
         var channelQuery = "channel=" + Uri.EscapeDataString(channel);
