@@ -1,7 +1,7 @@
 # Windows desktop
 
 Build the Windows variant of the gateway. It uses the same server and CLI as
-the headless build and adds the tray and bot overview to the same executable.
+the headless build and adds the tray and the WPF overview and journal to the same executable.
 
 ```powershell
 dotnet publish src/Gateway/Gateway.csproj -c Release -r win-x64 `

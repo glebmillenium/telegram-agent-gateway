@@ -1,0 +1,164 @@
+<Window x:Class="GatewayTray.BotOverview" x:ClassModifier="internal"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Telegram Gateway" Icon="Gateway.ico" Width="1120" Height="740"
+        MinWidth="820" MinHeight="620" WindowStartupLocation="CenterScreen"
+        Background="#F1F5FB" Foreground="#172846" FontFamily="Segoe UI" FontSize="14">
+    <Window.Resources>
+        <Style TargetType="Button">
+            <Setter Property="Background" Value="White"/>
+            <Setter Property="Foreground" Value="#223656"/>
+            <Setter Property="BorderBrush" Value="#CCD8EB"/>
+            <Setter Property="Padding" Value="13,7"/>
+            <Setter Property="MinHeight" Value="34"/>
+            <Setter Property="Margin" Value="0,0,8,0"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Surface" Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="1" CornerRadius="7">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"
+                                              Margin="{TemplateBinding Padding}"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Surface" Property="Opacity" Value=".82"/>
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="Surface" Property="Opacity" Value=".67"/>
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter TargetName="Surface" Property="Opacity" Value=".42"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <Style TargetType="DataGrid">
+            <Setter Property="IsReadOnly" Value="True"/>
+            <Setter Property="AutoGenerateColumns" Value="False"/>
+            <Setter Property="CanUserAddRows" Value="False"/>
+            <Setter Property="CanUserDeleteRows" Value="False"/>
+            <Setter Property="HeadersVisibility" Value="Column"/>
+            <Setter Property="SelectionMode" Value="Single"/>
+            <Setter Property="RowHeight" Value="35"/>
+            <Setter Property="ColumnHeaderHeight" Value="36"/>
+            <Setter Property="GridLinesVisibility" Value="Horizontal"/>
+            <Setter Property="HorizontalGridLinesBrush" Value="#ECF1F8"/>
+            <Setter Property="BorderBrush" Value="#DDE7F4"/>
+            <Setter Property="Background" Value="White"/>
+            <Setter Property="AlternatingRowBackground" Value="#F7FAFF"/>
+        </Style>
+        <Style TargetType="DataGridColumnHeader">
+            <Setter Property="Padding" Value="10,0"/>
+            <Setter Property="Background" Value="#EAF1FC"/>
+            <Setter Property="Foreground" Value="#344E72"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+        </Style>
+        <Style TargetType="DataGridCell">
+            <Setter Property="Padding" Value="8,4"/>
+        </Style>
+        <Style TargetType="ComboBox">
+            <Setter Property="Padding" Value="7,5"/>
+            <Setter Property="Margin" Value="0,0,10,0"/>
+            <Setter Property="MinWidth" Value="137"/>
+        </Style>
+    </Window.Resources>
+    <Grid Margin="24">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+        </Grid.RowDefinitions>
+        <Border Background="#142641" CornerRadius="15" Padding="22,18">
+            <DockPanel LastChildFill="True">
+                <Border DockPanel.Dock="Right" CornerRadius="18" Background="#263D60"
+                        HorizontalAlignment="Right" VerticalAlignment="Center" Padding="13,8" Margin="12,0,0,0">
+                    <StackPanel Orientation="Horizontal">
+                        <Ellipse x:Name="StatusDot" Width="8" Height="8" Fill="#F8CA74" Margin="0,0,8,0"/>
+                        <TextBlock x:Name="GatewayState" Text="Проверяю состояние" Foreground="White"/>
+                    </StackPanel>
+                </Border>
+                <StackPanel>
+                    <TextBlock Text="Telegram Gateway" Foreground="White" FontSize="30" FontWeight="SemiBold"/>
+                    <TextBlock Text="Управление шлюзом и история доставки" Foreground="#B6C7E4" Margin="0,3,0,0"/>
+                </StackPanel>
+            </DockPanel>
+        </Border>
+        <WrapPanel Grid.Row="1" Margin="0,15,0,15">
+            <Button x:Name="StartButton" Content="Запустить" Background="#235AC3" Foreground="White" BorderBrush="#235AC3" IsEnabled="False"/>
+            <Button x:Name="StopButton" Content="Остановить" IsEnabled="False"/>
+            <Button x:Name="RestartButton" Content="Перезапустить" IsEnabled="False"/>
+            <Button x:Name="RefreshButton" Content="Обновить статус"/>
+        </WrapPanel>
+        <TabControl x:Name="Tabs" Grid.Row="2" Background="White" BorderBrush="#DDE7F4">
+            <TabItem Header="Обзор">
+                <Grid Margin="15">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="*"/>
+                        <RowDefinition Height="Auto"/>
+                    </Grid.RowDefinitions>
+                    <TextBlock Text="Подключённые боты" FontSize="21" FontWeight="SemiBold"/>
+                    <TextBlock x:Name="Summary" Grid.Row="1" Foreground="#47628A" Margin="0,5,0,12" TextWrapping="Wrap"/>
+                    <DataGrid x:Name="BotGrid" Grid.Row="2">
+                        <DataGrid.Columns>
+                            <DataGridTextColumn Header="Бот" Binding="{Binding Id}" Width="1*"/>
+                            <DataGridTextColumn Header="Telegram" Binding="{Binding Username}" Width="2*"/>
+                            <DataGridTextColumn Header="Маршрут" Binding="{Binding Route}" Width="1.25*"/>
+                            <DataGridTextColumn Header="Проверка API" Binding="{Binding Api}" Width="1.4*"/>
+                        </DataGrid.Columns>
+                    </DataGrid>
+                    <TextBlock x:Name="Metrics" Grid.Row="3" Margin="0,12,0,0" TextWrapping="Wrap" Foreground="#47628A"/>
+                </Grid>
+            </TabItem>
+            <TabItem x:Name="JournalTab" Header="Журнал">
+                <Grid Margin="15">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="3*"/>
+                        <RowDefinition Height="8"/>
+                        <RowDefinition Height="2*"/>
+                    </Grid.RowDefinitions>
+                    <WrapPanel>
+                        <ComboBox x:Name="BotFilter" AutomationProperties.Name="Фильтр по боту"/>
+                        <ComboBox x:Name="DirectionFilter" AutomationProperties.Name="Направление"/>
+                        <CheckBox x:Name="ErrorsOnly" Content="Только ошибки" VerticalAlignment="Center" Margin="0,0,13,0"/>
+                        <Button x:Name="JournalRefresh" Content="Обновить"/>
+                        <Button x:Name="Newer" Content="Новее" IsEnabled="False"/>
+                        <Button x:Name="Older" Content="Старее" IsEnabled="False"/>
+                    </WrapPanel>
+                    <TextBlock x:Name="JournalState" Grid.Row="1" Margin="0,9,0,9" Foreground="#47628A"/>
+                    <DataGrid x:Name="HistoryGrid" Grid.Row="2">
+                        <DataGrid.RowStyle>
+                            <Style TargetType="DataGridRow">
+                                <Style.Triggers>
+                                    <DataTrigger Binding="{Binding Source.Attention}" Value="error"><Setter Property="Foreground" Value="#A2253A"/></DataTrigger>
+                                    <DataTrigger Binding="{Binding Source.Attention}" Value="unknown"><Setter Property="Foreground" Value="#89570D"/></DataTrigger>
+                                </Style.Triggers>
+                            </Style>
+                        </DataGrid.RowStyle>
+                        <DataGrid.Columns>
+                            <DataGridTextColumn Header="Время" Binding="{Binding Time}" Width="118"/>
+                            <DataGridTextColumn Header="Направление" Binding="{Binding Direction}" Width="108"/>
+                            <DataGridTextColumn Header="Бот" Binding="{Binding Source.Bot}" Width="86"/>
+                            <DataGridTextColumn Header="От кого" Binding="{Binding Source.From}" Width="100"/>
+                            <DataGridTextColumn Header="Кому" Binding="{Binding Source.To}" Width="100"/>
+                            <DataGridTextColumn Header="Чат / тема" Binding="{Binding ChatTopic}" Width="140"/>
+                            <DataGridTextColumn Header="Доставка" Binding="{Binding State}" Width="190"/>
+                            <DataGridTextColumn Header="Сообщение" Binding="{Binding Preview}" Width="*" MinWidth="145"/>
+                        </DataGrid.Columns>
+                    </DataGrid>
+                    <GridSplitter Grid.Row="3" Height="8" HorizontalAlignment="Stretch" Background="#EAF1FC"/>
+                    <TextBox x:Name="Details" Grid.Row="4" IsReadOnly="True" TextWrapping="Wrap"
+                             VerticalScrollBarVisibility="Auto" Padding="12" Background="#F7FAFF"
+                             BorderBrush="#DDE7F4" AutomationProperties.Name="Подробности сообщения"/>
+                </Grid>
+            </TabItem>
+        </TabControl>
+    </Grid>
+</Window>

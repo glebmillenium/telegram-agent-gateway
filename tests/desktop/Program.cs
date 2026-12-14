@@ -1,4 +1,6 @@
+using System.IO;
 using System.Net;
+using System.Net.Http;
 using System.Net.Sockets;
 using System.Reflection;
 using System.Runtime.Loader;
@@ -65,7 +67,7 @@ internal static class Program
             throw new InvalidOperationException(name);
         }
 
-        type.GetMethod("Open", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(tray, [true]);
+        type.GetMethod("Open", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(tray, [false]);
         var failure = 0;
         using var timer = new System.Windows.Forms.Timer { Interval = 300 };
         timer.Tick += async (_, _) =>
@@ -76,6 +78,13 @@ internal static class Program
                 var stop = Item("Остановить");
                 var start = Item("Запустить");
                 await WaitFor(async () => stop.Enabled && await IsHealthy(), "tray starts actual host");
+                var overview = (System.Windows.Window)type.GetField("overview", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(tray)!;
+                var tabs = (System.Windows.Controls.TabControl)overview.FindName("Tabs")!;
+                tabs.SelectedItem = overview.FindName("JournalTab");
+                var journal = (System.Windows.Controls.TextBlock)overview.FindName("JournalState")!;
+                await WaitFor(() => Task.FromResult(journal.Text.Contains("записей нет")), "WPF journal reads the isolated SQLite state");
+                overview.Close();
+                await WaitFor(async () => !overview.IsVisible && await IsHealthy(), "closing WPF overview leaves the gateway running");
                 stop.PerformClick();
                 await WaitFor(async () => start.Enabled && icon.Visible && !await IsHealthy(), "Stop releases the port and leaves tray visible");
                 start.PerformClick();

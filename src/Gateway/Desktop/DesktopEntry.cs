@@ -136,19 +136,20 @@ internal sealed class GatewayStatusTray : ApplicationContext
     internal void ShowOverview()
     {
         if (exiting) return;
-        if (overview is { IsDisposed: false })
+        if (overview is not null)
         {
-            if (overview.WindowState == FormWindowState.Minimized)
-                overview.WindowState = FormWindowState.Normal;
+            if (overview.WindowState == System.Windows.WindowState.Minimized)
+                overview.WindowState = System.Windows.WindowState.Normal;
             overview.Show();
             overview.Activate();
             return;
         }
 
         overview = new BotOverview(gateway, Change);
-        overview.FormClosing += (_, e) =>
+        System.Windows.Forms.Integration.ElementHost.EnableModelessKeyboardInterop(overview);
+        overview.Closing += (_, e) =>
         {
-            if (exiting || e.CloseReason != CloseReason.UserClosing) return;
+            if (exiting || closing) return;
             e.Cancel = true;
             overview.Hide();
         };
@@ -201,7 +202,7 @@ internal sealed class GatewayStatusTray : ApplicationContext
         {
             changing = false;
             await Refresh();
-            if (!closing && overview is { IsDisposed: false }) await overview.RefreshStatus();
+            if (!closing && overview is not null) await overview.RefreshStatus();
         }
     }
 
@@ -212,7 +213,7 @@ internal sealed class GatewayStatusTray : ApplicationContext
             closing = true;
             lifetime.Cancel();
             timer.Dispose();
-            overview?.Dispose();
+            overview?.Close();
             icon.Visible = false;
             icon.Dispose();
             menu.Dispose();

@@ -5,11 +5,17 @@
   <PropertyGroup Condition="'$(GatewayDesktop)' == 'true'">
     <TargetFramework>net10.0-windows</TargetFramework>
     <UseWindowsForms>true</UseWindowsForms>
+    <UseWPF>true</UseWPF>
     <ApplicationIcon>Desktop/Gateway.ico</ApplicationIcon>
     <NuGetLockFilePath>packages.desktop.lock.json</NuGetLockFilePath>
     <OutputType>WinExe</OutputType>
     <DefineConstants>$(DefineConstants);GATEWAY_DESKTOP</DefineConstants>
   </PropertyGroup>
+  <ItemGroup Condition="'$(GatewayDesktop)' == 'true'">
+    <Resource Include="Desktop/Gateway.ico" />
+    <Using Include="System.IO" />
+    <Using Include="System.Net.Http" />
+  </ItemGroup>
   <ItemGroup Condition="'$(GatewayDesktop)' != 'true'">
     <Compile Remove="Desktop/**/*.cs" />
   </ItemGroup>
