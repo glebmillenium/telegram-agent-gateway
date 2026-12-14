@@ -56,3 +56,11 @@ time limit. It opens the desktop gateway with the adjacent configuration but
 does not show the overview until requested. Stop the old controller and
 components before starting it on the production port. Once the new process
 owns that port and health is confirmed, keep the old tasks disabled.
+## Read-only bot profile catalog
+
+To enable the **Профили ботов** view, set the optional
+"profileCatalogFile" in gateway.json to a local JSON path (absolute or relative
+to gateway.json). The view supports schemaVersion 1 with version, status and
+profiles entries containing id, role, tone, skillRefs (list of names), and an
+optional source. The UI only reads the file; it never activates profiles,
+changes skills, or accesses provider memory.

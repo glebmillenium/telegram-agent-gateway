@@ -34,11 +34,12 @@ internal static class Program
             probe.Start();
             port = ((IPEndPoint)probe.LocalEndpoint).Port;
         }
-        var config = new GatewayConfig
-        {
-            Port = port,
-            StateDirectory = Path.Combine(Path.GetTempPath(), "gateway-menu-" + Guid.NewGuid().ToString("N"))
-        };
+        var directory = Directory.CreateTempSubdirectory("gateway-menu-").FullName;
+        var configPath = Path.Combine(directory, "gateway.json");
+        File.WriteAllText(configPath, $$"""
+            {"port":{{port}},"stateDirectory":"state","profileCatalogFile":"fixture.json"}
+            """);
+        var config = GatewayConfig.Load(configPath);
         var assembly = typeof(GatewayConfig).Assembly;
         object New(string name, params object[] arguments) =>
             Activator.CreateInstance(assembly.GetType("GatewayTray." + name, throwOnError: true)!, arguments)!;
@@ -83,6 +84,27 @@ internal static class Program
                 tabs.SelectedItem = overview.FindName("JournalTab");
                 var journal = (System.Windows.Controls.TextBlock)overview.FindName("JournalState")!;
                 await WaitFor(() => Task.FromResult(journal.Text.Contains("записей нет")), "WPF journal reads the isolated SQLite state");
+                var fixture = Path.Combine(directory, "fixture.json");
+                tabs.SelectedItem = overview.FindName("ProfileTab");
+                var profileState = (System.Windows.Controls.TextBlock)overview.FindName("ProfileState")!;
+                await WaitFor(() => Task.FromResult(profileState.Text.Contains("не найден")), "WPF profile tab reports missing catalog");
+                await File.WriteAllTextAsync(fixture, "not json");
+                var refresh = (System.Windows.Controls.Button)overview.FindName("ProfileRefresh")!;
+                refresh.RaiseEvent(new System.Windows.RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
+                await WaitFor(() => Task.FromResult(profileState.Text.Contains("Неверный формат")), "WPF profile tab reports malformed catalog");
+                await File.WriteAllTextAsync(fixture, """
+                    {"schemaVersion":1,"version":3,"status":"draft","profiles":[
+                      {"id":"test-bot","role":"Fixture role","tone":"Fixture tone","skillRefs":["fixture-skill"],"source":"Fixture source"},
+                      {"id":"test-alternate","role":"Other role","tone":"Other tone","skillRefs":[]}
+                    ]}
+                    """);
+                refresh.RaiseEvent(new System.Windows.RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
+                var details = (System.Windows.Controls.TextBox)overview.FindName("ProfileDetails")!;
+                await WaitFor(() => Task.FromResult(profileState.Text.Contains("Версия 3") && profileState.Text.Contains("черновик") && details.Text.Contains("fixture-skill")), "WPF profile refresh shows draft version and skill references");
+                var profiles = (System.Windows.Controls.DataGrid)overview.FindName("ProfileGrid")!;
+                profiles.SelectedIndex = 1;
+                await WaitFor(() => Task.FromResult(details.Text.Contains("Other role") && !details.Text.Contains("fixture-skill")), "WPF profile selection changes details");
+
                 overview.Close();
                 await WaitFor(async () => !overview.IsVisible && await IsHealthy(), "closing WPF overview leaves the gateway running");
                 stop.PerformClick();

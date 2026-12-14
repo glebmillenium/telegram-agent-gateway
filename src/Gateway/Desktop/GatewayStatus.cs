@@ -17,6 +17,7 @@ internal sealed record BotRoute(string Id, string Username, string Route, string
 
 internal sealed class GatewayStatus(TelegramGateway.GatewayConfig config, GatewayHost host) : IDisposable
 {
+    internal string? ProfileCatalogFile => config.ProfileCatalogFile;
     internal string HistoryDatabase => Path.Combine(config.StateDirectory, "gateway-dotnet.sqlite");
     readonly HttpClient http = new(new HttpClientHandler
     {

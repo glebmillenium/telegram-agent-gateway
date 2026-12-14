@@ -13,6 +13,7 @@ public sealed class GatewayConfig
     public string StateDirectory { get; set; } = "state/dotnet-sidecar";
     public List<BotConfig> Bots { get; init; } = [];
     public List<TelegramTopicName> TopicNames { get; init; } = [];
+    public string? ProfileCatalogFile { get; set; }
     public string ApiBase => $"http://127.0.0.1:{Port}";
 
     public static GatewayConfig Load(string file, bool verifyRouteEnvironment = true)
@@ -46,7 +47,10 @@ public sealed class GatewayConfig
         }
         var config = root?.Deserialize<GatewayConfig>(options)
             ?? throw new InvalidDataException("Missing configuration");
-        config.StateDirectory = Path.GetFullPath(config.StateDirectory, Path.GetDirectoryName(Path.GetFullPath(file))!);
+        var directory = Path.GetDirectoryName(Path.GetFullPath(file))!;
+        config.StateDirectory = Path.GetFullPath(config.StateDirectory, directory);
+        config.ProfileCatalogFile = string.IsNullOrWhiteSpace(config.ProfileCatalogFile)
+            ? null : Path.GetFullPath(config.ProfileCatalogFile, directory);
         config.Validate(verifyRouteEnvironment);
         return config;
     }

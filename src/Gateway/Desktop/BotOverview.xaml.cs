@@ -37,12 +37,16 @@ internal partial class BotOverview : Window
         };
         Tabs.SelectionChanged += async (_, e) =>
         {
-            if (ReferenceEquals(e.Source, Tabs) && ReferenceEquals(Tabs.SelectedItem, JournalTab))
+            if (!ReferenceEquals(e.Source, Tabs)) return;
+            if (ReferenceEquals(Tabs.SelectedItem, ProfileTab)) await RefreshProfiles();
+            if (ReferenceEquals(Tabs.SelectedItem, JournalTab))
             {
                 started = true;
                 await LoadPage(page);
             }
         };
+        ProfileRefresh.Click += async (_, _) => await RefreshProfiles();
+        ProfileGrid.SelectionChanged += (_, _) => ShowProfile(ProfileGrid.SelectedItem as BotProfile);
         BotFilter.SelectionChanged += async (_, _) => { if (!updating) await LoadPage(0); };
         DirectionFilter.SelectionChanged += async (_, _) => await LoadPage(0);
         ErrorsOnly.Checked += async (_, _) => await LoadPage(0);
@@ -58,6 +62,53 @@ internal partial class BotOverview : Window
                 $"ID сообщения: {item.MessageId?.ToString() ?? "—"}   |   Ответ на: {item.ReplyToId?.ToString() ?? "—"}   |   Попыток: {item.Attempts?.ToString() ?? "—"}\r\n\r\n" +
                 (item.EventId is { } id ? $"ID события: {id}\r\n\r\n" : "") + KindBadge(item.Kind) + item.Text + (item.Attachments.Length == 0 ? "" : "\r\n\r\nВложения:\r\n" + item.Attachments);
         };
+    }
+
+    void ShowProfile(BotProfile? profile)
+    {
+        if (profile is null) { ProfileDetails.Clear(); return; }
+        var skills = profile.SkillRefs.Length > 0 ? "\n• " + string.Join("\n• ", profile.SkillRefs) : " — не указаны";
+        ProfileDetails.Text = $"{profile.Id}\n\nРоль: {profile.Role}\nТон: {profile.Tone}\n\nСсылки на навыки:{skills}" +
+            (string.IsNullOrWhiteSpace(profile.Source) ? "" : $"\n\nИсточник: {profile.Source}");
+    }
+
+    async Task RefreshProfiles()
+    {
+        if (closed || !ProfileRefresh.IsEnabled) return;
+        ProfileRefresh.IsEnabled = false;
+        var selected = (ProfileGrid.SelectedItem as BotProfile)?.Id;
+        ProfileGrid.ItemsSource = null;
+        ProfileDetails.Clear();
+        ProfileState.Text = "Читаю каталог…";
+        try
+        {
+            if (gateway.ProfileCatalogFile is not { } path)
+            {
+                ProfileState.Text = "Каталог не подключён. Укажи profileCatalogFile в конфигурации шлюза.";
+                return;
+            }
+            var catalog = await ProfileCatalog.ReadAsync(path, lifetime.Token);
+            if (closed) return;
+            var status = catalog.Status == "draft" ? "черновик" : catalog.Status;
+            ProfileState.Text = $"Версия {catalog.Version} · {status} · Профилей: {catalog.Profiles.Length} · Только просмотр";
+            ProfileGrid.ItemsSource = catalog.Profiles;
+            if (catalog.Profiles.Length > 0)
+                ProfileGrid.SelectedItem = catalog.Profiles.FirstOrDefault(x => x.Id == selected) ?? catalog.Profiles[0];
+        }
+        catch (OperationCanceledException) when (closed) { }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        {
+            if (!closed) ProfileState.Text = "Файл каталога не найден. Проверь profileCatalogFile и нажми «Обновить».";
+        }
+        catch (Exception ex) when (ex is System.Text.Json.JsonException or InvalidDataException)
+        {
+            if (!closed) ProfileState.Text = "Неверный формат каталога. Проверь JSON и версию схемы.";
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            if (!closed) ProfileState.Text = "Не удалось открыть каталог. Проверь доступ к файлу.";
+        }
+        finally { if (!closed) ProfileRefresh.IsEnabled = true; }
     }
 
     internal void UpdateControls(GatewaySnapshot? snapshot)

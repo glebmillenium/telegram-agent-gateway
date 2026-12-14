@@ -159,6 +159,34 @@
                              BorderBrush="#DDE7F4" AutomationProperties.Name="Подробности сообщения"/>
                 </Grid>
             </TabItem>
+            <TabItem x:Name="ProfileTab" Header="Профили ботов">
+                <Grid Margin="15">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="*"/>
+                        <RowDefinition Height="8"/>
+                        <RowDefinition Height="2*"/>
+                    </Grid.RowDefinitions>
+                    <DockPanel>
+                        <Button x:Name="ProfileRefresh" DockPanel.Dock="Right" Content="Обновить"/>
+                        <TextBlock Text="Каталог профилей" FontSize="21" FontWeight="SemiBold"/>
+                    </DockPanel>
+                    <TextBlock x:Name="ProfileState" Grid.Row="1" Margin="0,9,0,9" Foreground="#47628A"
+                               TextWrapping="Wrap" AutomationProperties.Name="Состояние каталога"/>
+                    <DataGrid x:Name="ProfileGrid" Grid.Row="2" AutomationProperties.Name="Список профилей">
+                        <DataGrid.Columns>
+                            <DataGridTextColumn Header="Бот" Binding="{Binding Id}" Width="1*" MinWidth="100"/>
+                            <DataGridTextColumn Header="Роль" Binding="{Binding Role}" Width="3*" MinWidth="180"/>
+                            <DataGridTextColumn Header="Тон" Binding="{Binding Tone}" Width="2*" MinWidth="130"/>
+                        </DataGrid.Columns>
+                    </DataGrid>
+                    <GridSplitter Grid.Row="3" Height="8" HorizontalAlignment="Stretch" Background="#EAF1FC"/>
+                    <TextBox x:Name="ProfileDetails" Grid.Row="4" IsReadOnly="True" TextWrapping="Wrap"
+                             VerticalScrollBarVisibility="Auto" Padding="12" Background="#F7FAFF"
+                             BorderBrush="#DDE7F4" AutomationProperties.Name="Подробности профиля"/>
+                </Grid>
+            </TabItem>
         </TabControl>
     </Grid>
 </Window>
