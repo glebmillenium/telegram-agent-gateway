@@ -22,7 +22,7 @@ internal partial class BotOverview : Window
         InitializeComponent();
         BotFilter.Items.Add("Все боты");
         BotFilter.SelectedIndex = 0;
-        DirectionFilter.ItemsSource = new[] { "Все сообщения", "Входящие", "Исходящие" };
+        DirectionFilter.ItemsSource = new[] { "Все события", "Входящие", "Исходящие", "ID через Slack", "Чтение ботом" };
         DirectionFilter.SelectedIndex = 0;
         StartButton.Click += async (_, _) => await change(GatewayCommand.Start);
         StopButton.Click += async (_, _) => await change(GatewayCommand.Stop);
@@ -56,7 +56,7 @@ internal partial class BotOverview : Window
             var item = view.Source;
             Details.Text = $"{item.From} → {item.To}   |   {view.State}\r\n" +
                 $"ID сообщения: {item.MessageId?.ToString() ?? "—"}   |   Ответ на: {item.ReplyToId?.ToString() ?? "—"}   |   Попыток: {item.Attempts?.ToString() ?? "—"}\r\n\r\n" +
-                KindBadge(item.Kind) + item.Text + (item.Attachments.Length == 0 ? "" : "\r\n\r\nВложения:\r\n" + item.Attachments);
+                (item.EventId is { } id ? $"ID события: {id}\r\n\r\n" : "") + KindBadge(item.Kind) + item.Text + (item.Attachments.Length == 0 ? "" : "\r\n\r\nВложения:\r\n" + item.Attachments);
         };
     }
 
@@ -112,7 +112,7 @@ internal partial class BotOverview : Window
         if (!started || target < 0 || closed) return;
         var request = ++revision;
         var bot = BotFilter.SelectedIndex > 0 ? (string)BotFilter.SelectedItem! : "";
-        var direction = DirectionFilter.SelectedIndex switch { 1 => "in", 2 => "out", _ => "" };
+        var direction = DirectionFilter.SelectedIndex switch { 1 => "in", 2 => "out", 3 => "ref", 4 => "read", _ => "" };
         var errors = ErrorsOnly.IsChecked == true;
         JournalState.Text = "Читаю историю…";
         Newer.IsEnabled = Older.IsEnabled = false;
@@ -131,8 +131,8 @@ internal partial class BotOverview : Window
             var shown = rows.Take(MessageHistory.PageSize).Select(item =>
             {
                 var preview = KindBadge(item.Kind) + item.Text.Replace('\r', ' ').Replace('\n', ' ');
-                return new JournalView(item, DateTimeOffset.FromUnixTimeSeconds(item.At).ToLocalTime().ToString("dd.MM HH:mm:ss"),
-                    item.Direction == "in" ? "Входящее" : "Исходящее", $"{item.Chat} / {item.Topic?.ToString() ?? "General"}",
+                return new JournalView(item, DateTimeOffset.FromUnixTimeMilliseconds(item.At).ToLocalTime().ToString(item.Direction == "read" ? "dd.MM HH:mm:ss.fff" : "dd.MM HH:mm:ss"),
+                    item.Direction switch { "in" => "Входящее", "ref" => "ID через Slack", "read" => "Чтение ботом", _ => "Исходящее" }, $"{item.Chat} / {item.Topic?.ToString() ?? "General"}",
                     FormatState(item.State), preview.Length > 160 ? preview[..160] + "…" : preview);
             }).ToArray();
             HistoryGrid.ItemsSource = shown;
@@ -160,6 +160,8 @@ internal partial class BotOverview : Window
         return prefix + (status switch {
             "accepted" => "принято шлюзом, без маршрута", "delivered" => "передано боту",
             "sent" => "отправлено в Telegram", "queued" => "в очереди",
+            "slack_reference_sent" => "Slack получил ID",
+            "event_body_served" => "Шлюз выдал текст боту",
             "delivering" => "передаётся боту", "sending" => "отправляется",
             "failed" or "rejected" or "attention" => "Ошибка", "unknown" => "Не подтверждено",
             "revoked" => "Отменено", _ => status

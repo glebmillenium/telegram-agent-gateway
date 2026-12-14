@@ -22,6 +22,16 @@ config path remains useful for scheduled and test runs.
 - Use `--minimized` after the config path to start in the tray without opening the overview.
 - `serve --config` and `call` remain available without opening a window.
 
+## Reading the journal
+
+The journal distinguishes "ID via Slack" (Slack accepted the reference) from
+"Read by bot" (the local gateway authorized a request by ID and issued the
+response). The read row shows the authenticated bot and credential-source name,
+local time to milliseconds, IDs and the exact message text at the time of the
+request. A read row confirms that the gateway issued the response, not that an
+agent processed it. Older receipts without a payload-format marker and older
+text requests are not reconstructed.
+
 ## Local checks
 
 With the published directory in $build, run these from the repository root.

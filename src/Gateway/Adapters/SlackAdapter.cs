@@ -76,7 +76,7 @@ public sealed class SlackAdapter(HttpClient http) : IRouteAdapter
                 msg["edited"] is not null || (msg["thread_ts"]?.GetValue<string>() ?? ts) != ts ||
                 msg["text"]?.GetValue<string>() != wireText)
                 throw new RouteDeliveryException("unknown", "slack_readback_mismatch");
-            return new RouteResult(new JsonObject { ["channel"] = channel, ["ts"] = ts });
+            return new RouteResult(new JsonObject { ["channel"] = channel, ["ts"] = ts, ["payload_kind"] = "gateway.event.ref.v1" });
         }
         catch (RouteDeliveryException failure) when (posted && failure.Outcome != "unknown")
         {

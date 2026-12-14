@@ -143,7 +143,7 @@
                             </Style>
                         </DataGrid.RowStyle>
                         <DataGrid.Columns>
-                            <DataGridTextColumn Header="Время" Binding="{Binding Time}" Width="118"/>
+                            <DataGridTextColumn Header="Время" Binding="{Binding Time}" Width="151"/>
                             <DataGridTextColumn Header="Направление" Binding="{Binding Direction}" Width="108"/>
                             <DataGridTextColumn Header="Бот" Binding="{Binding Source.Bot}" Width="86"/>
                             <DataGridTextColumn Header="От кого" Binding="{Binding Source.From}" Width="100"/>

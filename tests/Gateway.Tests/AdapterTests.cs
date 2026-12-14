@@ -116,6 +116,7 @@ public sealed class AdapterTests
         {
             var receipt = (await adapter.DeliverAsync(context, CancellationToken.None)).Receipt;
             Assert.Equal(timestamp, (string?)receipt["ts"]);
+            Assert.Equal("gateway.event.ref.v1", (string?)receipt["payload_kind"]);
         }
         else
         {

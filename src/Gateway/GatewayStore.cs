@@ -69,6 +69,10 @@ public sealed partial class GatewayStore : IDisposable
                     CREATE TABLE IF NOT EXISTS trace(event TEXT NOT NULL REFERENCES events(id),actor TEXT,phase TEXT NOT NULL,
                         at INTEGER NOT NULL DEFAULT(unixepoch()),code TEXT);
                     CREATE INDEX IF NOT EXISTS event_trace ON trace(event);
+                    CREATE TABLE IF NOT EXISTS routed_event_reads(
+                        event TEXT NOT NULL REFERENCES events(id), source TEXT NOT NULL,
+                        at_ms INTEGER NOT NULL, returned_text TEXT NOT NULL);
+                    CREATE INDEX IF NOT EXISTS routed_event_reads_time ON routed_event_reads(at_ms);
                     CREATE TABLE IF NOT EXISTS callbacks(
                         event TEXT NOT NULL REFERENCES events(id), route TEXT NOT NULL, text TEXT NOT NULL,
                         attempts INTEGER NOT NULL DEFAULT 0, due INTEGER NOT NULL DEFAULT 0, state TEXT NOT NULL DEFAULT 'queued',
@@ -179,6 +183,14 @@ public sealed partial class GatewayStore : IDisposable
 
     private void Trace(string id, string? actor, string phase, string? code = null) =>
         Execute("INSERT INTO trace(event,actor,phase,code) VALUES($p0,$p1,$p2,$p3)", id, actor, phase, code);
+
+    internal void RecordRoutedEventRead(string id, string source, string text)
+    {
+        // A routed event body may be enriched after ingress. Keep the text actually issued,
+        // not a later projection, without duplicating the full response or its credentials.
+        lock (gate) Execute("INSERT INTO routed_event_reads VALUES($p0,$p1,$p2,$p3)",
+            id, source, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), text);
+    }
 
     public long GetOffset(string botId)
     {

@@ -323,6 +323,55 @@ public sealed class ReplyApiTests
         Assert.True((bool)denied["result"]!["isError"]!);
         var wrong = await instance.PostAsync("/mcp",Rpc("get_routed_event",new { event_id=Id+"0" }));
         Assert.True((bool)wrong["result"]!["isError"]!);
+        JsonObject status;
+        do
+        {
+            status = await instance.PostAsync("/mcp", Rpc("get_routed_event_status", new { event_id=Id }));
+            Assert.False((bool)status["result"]!["isError"]!);
+            var delivery = status["result"]!["structuredContent"]!["deliveries"]![0]!;
+            if ((string?)delivery["state"] == "delivered") break;
+            await Task.Delay(20, limit.Token);
+        } while (true);
+        var journal = Path.Combine(instance.Config.StateDirectory, "gateway-dotnet.sqlite");
+        var firstRead = Assert.Single(GatewayTray.MessageHistory.Read(journal, "fixture", "read", false, 0, TestTimeout));
+        Assert.Equal("event_body_served", firstRead.State);
+        Assert.Equal("fixture", firstRead.From);
+        Assert.Equal("first", firstRead.To);
+        Assert.Equal(Id, firstRead.EventId);
+        Assert.Equal(81L, firstRead.MessageId);
+        Assert.Equal((string?)observed["result"]!["structuredContent"]!["data"]!["text"], firstRead.Text);
+        Assert.InRange(firstRead.At, DateTimeOffset.UtcNow.AddSeconds(-10).ToUnixTimeMilliseconds(),
+            DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+
+        // Stage a Slack-style receipt in the isolated store; the actual text is on its own row.
+        using (var db = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={journal};Pooling=False"))
+        {
+            db.Open();
+            using var cmd = db.CreateCommand();
+            cmd.CommandText = "UPDATE deliveries SET receipt=json_object('channel','Cfixture','ts','1700000000.1','payload_kind','gateway.event.ref.v1') WHERE event=$id";
+            cmd.Parameters.AddWithValue("$id", Id);
+            Assert.Equal(1, cmd.ExecuteNonQuery());
+        }
+        var reference = Assert.Single(GatewayTray.MessageHistory.Read(journal, "", "ref", false, 0, TestTimeout));
+        Assert.Equal("slack_reference_sent", reference.State);
+        Assert.Equal(Id, reference.Text);
+        Assert.Equal("Slack", reference.To);
+        Assert.Empty(GatewayTray.MessageHistory.Read(journal, "fixture", "read", true, 0, TestTimeout));
+        Assert.Empty(GatewayTray.MessageHistory.Read(journal, "another-bot", "read", false, 0, TestTimeout));
+        using (var db = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={journal};Pooling=False"))
+        {
+            db.Open();
+            using var cmd = db.CreateCommand();
+            cmd.CommandText = "UPDATE events SET body=json_set(body,'$.data.text','enriched') WHERE id=$id";
+            cmd.Parameters.AddWithValue("$id", Id);
+            Assert.Equal(1, cmd.ExecuteNonQuery());
+        }
+        var reread = await instance.PostAsync("/mcp", request);
+        Assert.Equal("enriched", (string?)reread["result"]!["structuredContent"]!["data"]!["text"]);
+        var reads = GatewayTray.MessageHistory.Read(journal, "fixture", "read", false, 0, TestTimeout);
+        Assert.Equal(2, reads.Count);
+        Assert.Contains(reads, row => row.Text == firstRead.Text);
+        Assert.Contains(reads, row => row.Text == "enriched");
         var reply = Rpc("reply_to_routed_event",new { event_id=Id, reply_id="final", text="done" });
         var a = (await instance.PostAsync("/mcp",reply))["result"]!["structuredContent"]!;
         var b = (await instance.PostAsync("/mcp",reply))["result"]!["structuredContent"]!;
