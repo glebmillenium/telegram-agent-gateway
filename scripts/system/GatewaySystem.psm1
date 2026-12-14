@@ -122,12 +122,12 @@ function Write-SystemState([string]$Path, $Data) {
 }
 
 function Invoke-SystemEntry {
-    param([string]$RuntimeDirectory, [string]$SystemTaskName = 'TelegramGateway-CSharp-System')
+    param([string]$RuntimeDirectory)
     $names = Get-SystemNames $RuntimeDirectory
     $service = $folder = $task = $null
     try {
         $service = New-Object -ComObject Schedule.Service
-        $service.Connect(); $folder = $service.GetFolder('\'); $task = $folder.GetTask($SystemTaskName)
+        $service.Connect(); $folder = $service.GetFolder('\'); $task = $folder.GetTask('TelegramGateway-CSharp-System')
         if ([int]$task.State -eq 1) { throw 'System startup task is disabled' }
         if ([int]$task.State -ne 4) {
             $run = $task.Run($null)
@@ -215,4 +215,4 @@ function Start-SystemController {
     }
 }
 
-Export-ModuleMember -Function New-ComponentState,Resolve-Component,Get-SystemNames,Get-LogonKey,Invoke-SystemEntry,Start-SystemController
+Export-ModuleMember -Function New-ComponentState,Resolve-Component,Invoke-SystemEntry,Start-SystemController

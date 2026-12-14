@@ -67,5 +67,3 @@ check health and a single tray icon, exercise a normal tray exit and restore
 through that shortcut. Do not stop the working transport just to test startup.
 An actual logoff/login and live transport Stop/Restart require a suitable
 maintenance window; isolated checks cover the intentional-stop race.
-
-Live installation and acceptance evidence: [2026-12-09](system-startup-verification-20261209.md).
