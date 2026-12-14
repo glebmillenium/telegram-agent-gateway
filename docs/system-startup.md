@@ -6,7 +6,7 @@ the headless build and adds the tray and bot overview to the same executable.
 ```powershell
 dotnet publish src/Gateway/Gateway.csproj -c Release -r win-x64 `
   --self-contained true -p:GatewayDesktop=true -p:RestoreLockedMode=true
-Gateway.exe desktop --config C:\path\to\gateway.json
+Gateway.exe --config C:\path\to\gateway.json
 ```
 
 For a direct launch, place gateway.json next to Gateway.exe and double-click

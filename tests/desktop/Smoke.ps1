@@ -32,7 +32,7 @@ try {
     $launch = [Diagnostics.ProcessStartInfo]::new($exe)
     $launch.UseShellExecute = $false
     $launch.CreateNoWindow = $true
-    if (!$Direct) { foreach ($arg in @('desktop', '--config', $config)) { $launch.ArgumentList.Add($arg) } }
+    if (!$Direct) { foreach ($arg in @('--config', $config)) { $launch.ArgumentList.Add($arg) } }
     $process = [Diagnostics.Process]::Start($launch)
     Assert-Eventually { Get-Healthy } 'desktop starts its own server'
     Assert-Eventually {
