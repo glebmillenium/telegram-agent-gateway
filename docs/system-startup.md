@@ -9,6 +9,11 @@ dotnet publish src/Gateway/Gateway.csproj -c Release -r win-x64 `
 Gateway.exe desktop --config C:\path\to\gateway.json
 ```
 
+For a direct launch, place gateway.json next to Gateway.exe and double-click
+the executable. If the application directory is read-only, set stateDirectory
+to an absolute, writable location in that configuration. An optional explicit
+config path remains useful for scheduled and test runs.
+
 - Closing the overview with **×** hides the window. Telegram delivery continues.
 - Double-click the tray icon to reopen the overview and message history.
 - **Stop** stops the server inside the application; **Start** starts it again.

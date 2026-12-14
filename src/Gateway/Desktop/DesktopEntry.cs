@@ -4,11 +4,18 @@ namespace GatewayTray;
 
 internal static class DesktopEntry
 {
-    internal static Task<int> RunAsync(string file, bool minimized)
+    [System.Runtime.InteropServices.DllImport("kernel32.dll")]
+    private static extern bool FreeConsole();
+
+    internal static Task<int> RunDefaultAsync() =>
+        RunAsync(Path.Combine(AppContext.BaseDirectory, "gateway.json"), minimized: false, direct: true);
+
+    internal static Task<int> RunAsync(string file, bool minimized, bool direct = false)
     {
         var result = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
         var thread = new Thread(() =>
         {
+            if (direct) FreeConsole();
             try
             {
                 var config = TelegramGateway.GatewayConfig.Load(file);
@@ -34,7 +41,13 @@ internal static class DesktopEntry
             }
             catch (Exception ex)
             {
-                Console.Error.WriteLine($"Gateway desktop failed ({ex.GetType().Name}).");
+                if (direct)
+                    MessageBox.Show(File.Exists(file)
+                        ? "Не удалось запустить шлюз. Проверьте gateway.json."
+                        : "Положите gateway.json рядом с Gateway.exe.",
+                        "Telegram-шлюз", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                else
+                    Console.Error.WriteLine($"Gateway desktop failed ({ex.GetType().Name}).");
                 result.SetResult(1);
             }
         });
@@ -125,7 +138,7 @@ internal sealed class GatewayStatusTray : ApplicationContext
             return;
         }
 
-        overview = new BotOverview(gateway);
+        overview = new BotOverview(gateway, Change);
         overview.FormClosing += (_, e) =>
         {
             if (exiting || e.CloseReason != CloseReason.UserClosing) return;
@@ -134,10 +147,12 @@ internal sealed class GatewayStatusTray : ApplicationContext
         };
         overview.Show();
         overview.Activate();
+        _ = Refresh();
     }
 
     void Apply(GatewaySnapshot state)
     {
+        overview?.UpdateControls(changing ? null : state);
         start.Enabled = !changing && state.CanStart;
         stop.Enabled = restart.Enabled = !changing && state.CanStop;
         status.Text = $"Шлюз: {state.Label}";
@@ -162,6 +177,7 @@ internal sealed class GatewayStatusTray : ApplicationContext
     {
         if (changing || closing || exiting) return;
         changing = true;
+        overview?.UpdateControls(null);
         start.Enabled = stop.Enabled = restart.Enabled = false;
         status.Text = "Шлюз: выполняется команда…";
         icon.Text = status.Text;

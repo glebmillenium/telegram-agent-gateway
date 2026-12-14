@@ -6,6 +6,9 @@ internal sealed class BotOverview : Form
 {
     readonly GatewayStatus gateway;
     readonly HistoryPanel history;
+    readonly Button start = new() { Text = "Запустить", AutoSize = true, Enabled = false };
+    readonly Button stop = new() { Text = "Остановить", AutoSize = true, Enabled = false };
+    readonly Button restart = new() { Text = "Перезапустить", AutoSize = true, Enabled = false };
     readonly Label summary = new() { Dock = DockStyle.Fill, AutoEllipsis = true, TextAlign = ContentAlignment.MiddleLeft };
     readonly Label help = new()
     {
@@ -20,11 +23,13 @@ internal sealed class BotOverview : Form
     readonly CancellationTokenSource lifetime = new();
     bool disposingOverview;
 
-    internal BotOverview(GatewayStatus gateway)
+    internal BotOverview(GatewayStatus gateway, Func<GatewayCommand, Task> change)
     {
         this.gateway = gateway;
         history = new HistoryPanel(gateway.HistoryDatabase);
-        Text = "Telegram-шлюз: обзор ботов";
+        Text = "Telegram Gateway";
+        BackColor = Color.FromArgb(245, 248, 252);
+        Font = new Font("Segoe UI", 10);
         StartPosition = FormStartPosition.CenterScreen;
         ClientSize = new Size(1020, 560);
         MinimumSize = new Size(625, 355);
@@ -39,12 +44,24 @@ internal sealed class BotOverview : Form
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 45));
         layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 35));
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 36));
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 48));
         layout.Controls.Add(summary, 0, 0);
-        layout.Controls.Add(help, 0, 1);
+        var actions = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false, Margin = Padding.Empty };
+        foreach (var button in new[] { start, stop, restart, refresh })
+        {
+            button.FlatStyle = FlatStyle.Flat;
+            button.FlatAppearance.BorderColor = Color.FromArgb(207, 220, 238);
+            button.BackColor = Color.White;
+            button.Padding = new Padding(6, 2, 6, 2);
+            actions.Controls.Add(button);
+        }
+        start.Click += async (_, _) => await change(GatewayCommand.Start);
+        stop.Click += async (_, _) => await change(GatewayCommand.Stop);
+        restart.Click += async (_, _) => await change(GatewayCommand.Restart);
+        layout.Controls.Add(actions, 0, 1);
         layout.Controls.Add(bots, 0, 2);
         layout.Controls.Add(metrics, 0, 3);
-        layout.Controls.Add(refresh, 0, 4);
+        layout.Controls.Add(help, 0, 4);
         var tabs = new TabControl { Dock = DockStyle.Fill };
         var online = new TabPage("Обзор");
         var journal = new TabPage("История");
@@ -59,6 +76,14 @@ internal sealed class BotOverview : Form
 
         Shown += async (_, _) => await RefreshStatus();
         refresh.Click += async (_, _) => await RefreshStatus();
+    }
+
+    internal void UpdateControls(GatewaySnapshot? snapshot)
+    {
+        start.Enabled = snapshot?.CanStart ?? false;
+        stop.Enabled = restart.Enabled = snapshot?.CanStop ?? false;
+        summary.ForeColor = snapshot?.Healthy == true ? Color.FromArgb(19, 110, 75) : Color.FromArgb(40, 63, 94);
+        if (snapshot is not null) summary.Text = $"Шлюз: {snapshot.Label}";
     }
 
     internal async Task RefreshStatus()

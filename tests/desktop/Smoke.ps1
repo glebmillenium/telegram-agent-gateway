@@ -1,4 +1,4 @@
-param([Parameter(Mandatory)][string]$GatewayExe)
+param([Parameter(Mandatory)][string]$GatewayExe, [switch]$Direct)
 $ErrorActionPreference = 'Stop'
 $exe = (Resolve-Path -LiteralPath $GatewayExe).Path
 $dir = Join-Path ([IO.Path]::GetTempPath()) ('gateway-desktop-' + [guid]::NewGuid().ToString('N'))
@@ -7,8 +7,9 @@ $portProbe = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
 $portProbe.Start()
 try { $port = $portProbe.LocalEndpoint.Port }
 finally { $portProbe.Stop() }
-$config = Join-Path $dir 'gateway.json'
-@{ port = $port; stateDirectory = 'state'; bots = @() } | ConvertTo-Json | Set-Content -LiteralPath $config -Encoding utf8
+$config = if ($Direct) { Join-Path (Split-Path -Parent $exe) 'gateway.json' } else { Join-Path $dir 'gateway.json' }
+if (Test-Path -LiteralPath $config) { throw 'Refusing to overwrite an existing configuration' }
+@{ port = $port; stateDirectory = (Join-Path $dir 'state'); bots = @() } | ConvertTo-Json | Set-Content -LiteralPath $config -Encoding utf8
 $client = [Net.Http.HttpClient]::new()
 $client.Timeout = [TimeSpan]::FromSeconds(1)
 function Assert-Eventually([scriptblock]$Condition, [string]$Check) {
@@ -31,7 +32,7 @@ try {
     $launch = [Diagnostics.ProcessStartInfo]::new($exe)
     $launch.UseShellExecute = $false
     $launch.CreateNoWindow = $true
-    foreach ($arg in @('desktop', '--config', $config)) { $launch.ArgumentList.Add($arg) }
+    if (!$Direct) { foreach ($arg in @('desktop', '--config', $config)) { $launch.ArgumentList.Add($arg) } }
     $process = [Diagnostics.Process]::Start($launch)
     Assert-Eventually { Get-Healthy } 'desktop starts its own server'
     Assert-Eventually {
@@ -54,4 +55,5 @@ try {
         }
     }
     $client.Dispose()
+    if ($Direct) { Remove-Item -LiteralPath $config }
 }
