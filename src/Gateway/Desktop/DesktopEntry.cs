@@ -4,18 +4,14 @@ namespace GatewayTray;
 
 internal static class DesktopEntry
 {
-    [System.Runtime.InteropServices.DllImport("kernel32.dll")]
-    private static extern bool FreeConsole();
-
     internal static Task<int> RunDefaultAsync(bool minimized = false) =>
-        RunAsync(Path.Combine(AppContext.BaseDirectory, "gateway.json"), minimized, direct: true);
+        RunAsync(Path.Combine(AppContext.BaseDirectory, "gateway.json"), minimized);
 
-    internal static Task<int> RunAsync(string file, bool minimized, bool direct = false)
+    internal static Task<int> RunAsync(string file, bool minimized)
     {
         var result = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
         var thread = new Thread(() =>
         {
-            if (direct) FreeConsole();
             try
             {
                 DesktopSecrets.Load(file);
@@ -51,7 +47,7 @@ internal static class DesktopEntry
             }
             catch (Exception ex)
             {
-                if (direct && !minimized)
+                if (!minimized)
                     MessageBox.Show(File.Exists(file)
                         ? "Не удалось запустить шлюз. Проверьте gateway.json."
                         : "Положите gateway.json рядом с Gateway.exe.",

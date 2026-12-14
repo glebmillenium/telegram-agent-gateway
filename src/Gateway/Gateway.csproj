@@ -7,7 +7,7 @@
     <UseWindowsForms>true</UseWindowsForms>
     <ApplicationIcon>Desktop/Gateway.ico</ApplicationIcon>
     <NuGetLockFilePath>packages.desktop.lock.json</NuGetLockFilePath>
-    <DisableWinExeOutputInference>true</DisableWinExeOutputInference>
+    <OutputType>WinExe</OutputType>
     <DefineConstants>$(DefineConstants);GATEWAY_DESKTOP</DefineConstants>
   </PropertyGroup>
   <ItemGroup Condition="'$(GatewayDesktop)' != 'true'">
