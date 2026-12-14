@@ -34,11 +34,15 @@ dotnet run --project tests/desktop/DesktopChecks.csproj -c Release -p:GatewayBui
 
 ## Switching an existing Windows installation
 
-Keep the existing credential loader and configuration. Configure the loader
-to run `Gateway.exe desktop --config <file> --minimized` instead of `serve`.
-Use one interactive-user logon task or a Start menu shortcut to that loader.
-Before starting the desktop build, shut down the old controller and components
-so there is only one owner of the listening port and SQLite state. Remove the
-old component and controller task registrations only after verifying the new
-entry works. Do not copy or replace the configuration or SQLite state as part
-of installing the new executable.
+Set the existing production state directory explicitly in gateway.json; the
+desktop application does not move the database. Keep credentials out of JSON
+and out of Git. In addition to environment credentials, the Windows desktop
+application can load gateway.secrets.dpapi beside its configuration. That file
+is a UTF-8 JSON object mapping TGNET_* environment names to values, encrypted
+with Windows DPAPI for the same user who runs the app.
+
+Set up one interactive-user logon task to run Gateway.exe --minimized with no
+time limit. It opens the desktop gateway with the adjacent configuration but
+does not show the overview until requested. Stop the old controller and
+components before starting it on the production port. Once the new process
+owns that port and health is confirmed, keep the old tasks disabled.

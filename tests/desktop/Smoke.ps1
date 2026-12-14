@@ -10,6 +10,13 @@ finally { $portProbe.Stop() }
 $config = if ($Direct) { Join-Path (Split-Path -Parent $exe) 'gateway.json' } else { Join-Path $dir 'gateway.json' }
 if (Test-Path -LiteralPath $config) { throw 'Refusing to overwrite an existing configuration' }
 @{ port = $port; stateDirectory = (Join-Path $dir 'state'); bots = @() } | ConvertTo-Json | Set-Content -LiteralPath $config -Encoding utf8
+$secretFile = [IO.Path]::ChangeExtension($config, 'secrets.dpapi')
+if ($Direct) {
+    $clear = [Text.Encoding]::UTF8.GetBytes('{"TGNET_TEST_FIXTURE":"isolated"}')
+    Add-Type -AssemblyName System.Security.Cryptography.ProtectedData
+    $sealed = [Security.Cryptography.ProtectedData]::Protect($clear, $null, [Security.Cryptography.DataProtectionScope]::CurrentUser)
+    [IO.File]::WriteAllBytes($secretFile, $sealed)
+}
 $client = [Net.Http.HttpClient]::new()
 $client.Timeout = [TimeSpan]::FromSeconds(1)
 function Assert-Eventually([scriptblock]$Condition, [string]$Check) {
@@ -46,6 +53,10 @@ try {
     } 'close hides the overview and leaves the same process and health alive'
     $duplicate = [Diagnostics.Process]::Start($launch)
     Assert-Eventually { $duplicate.HasExited -and $duplicate.ExitCode -eq 0 -and (Get-Healthy) } 'no second application on the same port'
+    Assert-Eventually {
+        $process.Refresh()
+        $process.MainWindowHandle -ne [IntPtr]::Zero -and $process.MainWindowTitle.StartsWith('Telegram')
+    } 'second launch reopens the existing overview'
 } finally {
     # Never stop any other gateway instance. Only reap the processes started by this test.
     foreach ($child in @($duplicate, $process)) {
@@ -55,5 +66,5 @@ try {
         }
     }
     $client.Dispose()
-    if ($Direct) { Remove-Item -LiteralPath $config }
+    if ($Direct) { Remove-Item -LiteralPath $config,$secretFile }
 }

@@ -7,8 +7,8 @@ internal static class DesktopEntry
     [System.Runtime.InteropServices.DllImport("kernel32.dll")]
     private static extern bool FreeConsole();
 
-    internal static Task<int> RunDefaultAsync() =>
-        RunAsync(Path.Combine(AppContext.BaseDirectory, "gateway.json"), minimized: false, direct: true);
+    internal static Task<int> RunDefaultAsync(bool minimized = false) =>
+        RunAsync(Path.Combine(AppContext.BaseDirectory, "gateway.json"), minimized, direct: true);
 
     internal static Task<int> RunAsync(string file, bool minimized, bool direct = false)
     {
@@ -18,9 +18,16 @@ internal static class DesktopEntry
             if (direct) FreeConsole();
             try
             {
+                DesktopSecrets.Load(file);
                 var config = TelegramGateway.GatewayConfig.Load(file);
                 using var mutex = new Mutex(true, $"Local\\TelegramAgentGateway.Desktop.{config.Port}", out var first);
-                if (!first) { result.SetResult(0); return; }
+                using var show = new EventWaitHandle(false, EventResetMode.AutoReset, $"Local\\TelegramAgentGateway.Show.{config.Port}");
+                if (!first)
+                {
+                    if (!minimized) show.Set();
+                    result.SetResult(0);
+                    return;
+                }
                 try
                 {
                     Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
@@ -31,6 +38,9 @@ internal static class DesktopEntry
                     {
                         using var gateway = new GatewayStatus(config, host);
                         using var tray = new GatewayStatusTray(gateway);
+                        using var activation = new System.Windows.Forms.Timer { Interval = 200 };
+                        activation.Tick += (_, _) => { if (show.WaitOne(0)) tray.ShowOverview(); };
+                        activation.Start();
                         tray.Open(minimized);
                         Application.Run(tray);
                     }
@@ -41,7 +51,7 @@ internal static class DesktopEntry
             }
             catch (Exception ex)
             {
-                if (direct)
+                if (direct && !minimized)
                     MessageBox.Show(File.Exists(file)
                         ? "Не удалось запустить шлюз. Проверьте gateway.json."
                         : "Положите gateway.json рядом с Gateway.exe.",
@@ -127,8 +137,9 @@ internal sealed class GatewayStatusTray : ApplicationContext
         ExitThread();
     }
 
-    void ShowOverview()
+    internal void ShowOverview()
     {
+        if (exiting) return;
         if (overview is { IsDisposed: false })
         {
             if (overview.WindowState == FormWindowState.Minimized)

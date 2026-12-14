@@ -13,6 +13,7 @@ public static class Program
     {
 #if GATEWAY_DESKTOP
         if (args.Length == 0) return await GatewayTray.DesktopEntry.RunDefaultAsync();
+        if (args is ["--minimized"]) return await GatewayTray.DesktopEntry.RunDefaultAsync(minimized: true);
         if (args is ["--config", var explicitConfig])
             return await GatewayTray.DesktopEntry.RunAsync(explicitConfig, minimized: false);
         if (args is ["desktop", "--config", var desktopConfig])

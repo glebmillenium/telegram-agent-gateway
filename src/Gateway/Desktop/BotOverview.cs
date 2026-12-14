@@ -5,6 +5,7 @@ namespace GatewayTray;
 internal sealed class BotOverview : Form
 {
     readonly GatewayStatus gateway;
+    readonly Icon? applicationIcon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
     readonly HistoryPanel history;
     readonly Button start = new() { Text = "Запустить", AutoSize = true, Enabled = false };
     readonly Button stop = new() { Text = "Остановить", AutoSize = true, Enabled = false };
@@ -28,6 +29,7 @@ internal sealed class BotOverview : Form
         this.gateway = gateway;
         history = new HistoryPanel(gateway.HistoryDatabase);
         Text = "Telegram Gateway";
+        Icon = applicationIcon;
         BackColor = Color.FromArgb(245, 248, 252);
         Font = new Font("Segoe UI", 10);
         StartPosition = FormStartPosition.CenterScreen;
@@ -132,6 +134,7 @@ internal sealed class BotOverview : Form
             disposingOverview = true;
             lifetime.Cancel();
             lifetime.Dispose();
+            applicationIcon?.Dispose();
         }
         base.Dispose(disposing);
     }
