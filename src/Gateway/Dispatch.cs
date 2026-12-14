@@ -30,7 +30,7 @@ public sealed class RouteWorker(GatewayConfig config, GatewayStore store, IEnume
     }
 
     private DeliveryContext Context(StoredEvent ev, RouteConfig route) =>
-        new(ev.Envelope, route, Hash.Of($"{ev.Envelope["eventId"]}\n{route.Id}"), config.ApiBase);
+        new(store.PresentWithTopicName(ev.Envelope), route, Hash.Of($"{ev.Envelope["eventId"]}\n{route.Id}"), config.ApiBase);
 
     public async Task<bool> DispatchOnceAsync(BotConfig bot, RouteConfig route, CancellationToken ct)
     {

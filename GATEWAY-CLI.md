@@ -77,3 +77,9 @@ Run `Gateway.exe call <bot> get_attachment` with this JSON on stdin:
 ```
 
 Choose a new file in an existing local directory. Download never overwrites an existing file. Success returns the local path and byte count. The caller must be authorized for the same bot and event. The routine uses its Windows-connected tools to open the saved file. The gateway doesn't open, execute or interpret it. The standard Telegram Bot API download limit is 20 MiB per file.
+
+## Названия тем Telegram
+
+В полном событии webhook, Codex, get_routed_event и get_agent_inbox поле data.topic_name содержит известное шлюзу название темы. Числовые topic_id, chat_id и eventId не меняются. Slack по-прежнему получает только ссылку на событие; название есть в полном теле после чтения по ID. Неизвестное название не выдумывается.
+
+Telegram присылает названия в служебных событиях создания и переименования темы. Для ранее существующих тем можно задать начальные названия в конфигурации шлюза: "topicNames": [{"chatId": -12345, "topicId": 17, "name": "English"}]. Если Telegram сообщит другое название, событие платформы имеет приоритет над начальным значением.

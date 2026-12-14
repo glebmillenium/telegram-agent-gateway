@@ -534,4 +534,34 @@ public sealed class ReplyApiTests
         Assert.True((bool)injection["result"]!["isError"]!);
         Assert.Single(instance.Telegram.Sends);
     }
+    [Fact]
+    public async Task CurrentTopicNameIsContextForReadsAndInboxWithoutChangingAddressOrText()
+    {
+        await using var instance = new Instance(directReply:true);
+        instance.Config.TopicNames.Add(new TelegramTopicName(-12345, 17, "English"));
+        await instance.StartAsync();
+        var input = Rpc("get_routed_event", new { event_id = Id });
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        JsonObject first;
+        do
+        {
+            first = (await instance.PostAsync("/mcp", input))["result"]!.AsObject();
+            if (!(bool)first["isError"]!) break;
+            await Task.Delay(20, limit.Token);
+        } while (true);
+        var original = first["structuredContent"]!["data"]!;
+        Assert.Equal("English", (string?)original["topic_name"]);
+        var store = instance.App!.Services.GetRequiredService<GatewayStore>();
+        var bot = instance.Config.Bots[0];
+        var cursor = store.GetOffset(bot.Id);
+        store.AcceptBatch(bot, [], cursor, [new(-12345, 17, 100, "Bot profiles")]);
+        store.AcceptBatch(bot, [], cursor, [new(-12345, 17, 99, "Stale name")]);
+        var read = (await instance.PostAsync("/mcp",input))["result"]!["structuredContent"]!;
+        Assert.Equal(Id, (string?)read["eventId"]);
+        Assert.Equal(17L, (long?)read["data"]!["topic_id"]);
+        Assert.Equal("Bot profiles", (string?)read["data"]!["topic_name"]);
+        Assert.Equal((string?)original["text"], (string?)read["data"]!["text"]);
+        var inbox = (await instance.PostAsync("/mcp",Rpc("get_agent_inbox",new { })))["result"]!["structuredContent"]!["items"]!.AsArray();
+        Assert.Equal("Bot profiles", (string?)Assert.Single(inbox)!["event"]!["data"]!["topic_name"]);
+    }
 }

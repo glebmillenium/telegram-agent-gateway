@@ -54,6 +54,9 @@ public sealed partial class GatewayStore : IDisposable
                         chat INTEGER NOT NULL, topic INTEGER, mid INTEGER NOT NULL);
                     CREATE INDEX IF NOT EXISTS history ON events(bot,chat,topic,mid);
                     CREATE TABLE IF NOT EXISTS offsets(bot TEXT PRIMARY KEY, next INTEGER NOT NULL);
+                    CREATE TABLE IF NOT EXISTS telegram_topic_names(
+                        chat INTEGER NOT NULL, topic INTEGER NOT NULL, mid INTEGER NOT NULL,
+                        name TEXT NOT NULL, PRIMARY KEY(chat,topic));
                     CREATE TABLE IF NOT EXISTS verified_outbound(bot TEXT NOT NULL, chat INTEGER NOT NULL, topic INTEGER NOT NULL, mid INTEGER NOT NULL, PRIMARY KEY(bot,chat,topic,mid));
                     CREATE TABLE IF NOT EXISTS deliveries(
                         event TEXT NOT NULL REFERENCES events(id), bot TEXT NOT NULL, route TEXT NOT NULL,
@@ -197,10 +200,29 @@ public sealed partial class GatewayStore : IDisposable
         lock (gate) return (long?)Scalar("SELECT next FROM offsets WHERE bot=$p0", botId) ?? 0;
     }
 
-    public void AcceptBatch(BotConfig bot, IReadOnlyList<JsonObject> events, long nextOffset)
+    internal JsonObject PresentWithTopicName(JsonObject envelope)
+    {
+        var view = (JsonObject)envelope.DeepClone();
+        if (view["data"] is not JsonObject data || (long?)data["topic_id"] is not { } topic ||
+            (long?)data["chat_id"] is not { } chat) return view;
+        string? title;
+        lock (gate) title = (string?)Scalar("SELECT name FROM telegram_topic_names WHERE chat=$p0 AND topic=$p1", chat, topic);
+        title ??= config.TopicNames.FirstOrDefault(x => x.ChatId == chat && x.TopicId == topic)?.Name;
+        if (title is not null) data["topic_name"] = title;
+        return view;
+    }
+
+    public void AcceptBatch(BotConfig bot, IReadOnlyList<JsonObject> events, long nextOffset,
+        IReadOnlyList<TelegramTopicUpdate>? topicUpdates = null)
     {
         Write(() =>
         {
+            foreach (var topic in topicUpdates ?? [])
+                Execute("""
+                    INSERT INTO telegram_topic_names(chat,topic,mid,name) VALUES($p0,$p1,$p2,$p3)
+                    ON CONFLICT(chat,topic) DO UPDATE SET mid=excluded.mid,name=excluded.name
+                    WHERE excluded.mid > telegram_topic_names.mid
+                    """, topic.ChatId, topic.TopicId, topic.MessageId, topic.Name);
             foreach (var envelope in events)
                 if (!TryRouteTelegramReaction(bot, envelope)) AcceptEvent(bot, envelope);
             Execute("INSERT INTO offsets VALUES($p0,$p1) ON CONFLICT(bot) DO UPDATE SET next=MAX(next,excluded.next)", bot.Id, nextOffset);

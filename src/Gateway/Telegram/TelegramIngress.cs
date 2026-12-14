@@ -7,9 +7,12 @@ using System.Text.RegularExpressions;
 
 namespace TelegramGateway;
 
+public sealed record TelegramTopicUpdate(long ChatId, long TopicId, long MessageId, string Name);
+
 public sealed record TelegramBatch(IReadOnlyList<JsonObject> Events, long NextOffset)
 {
     public IReadOnlyList<long> RejectedUpdateIds { get; init; } = [];
+    public IReadOnlyList<TelegramTopicUpdate> TopicUpdates { get; init; } = [];
 }
 
 public static class TelegramIngress
@@ -117,6 +120,25 @@ public static class TelegramIngress
             (data["agent_recipient"] is null || (string?)data["agent_recipient"] == bot.Id);
     }
 
+    internal static bool ValidTopicName(string? name) =>
+        !string.IsNullOrWhiteSpace(name) && name.EnumerateRunes().Count() <= 128 &&
+        !name.Any(char.IsControl);
+
+    private static TelegramTopicUpdate? ReadTopicUpdate(BotConfig bot, JsonObject message)
+    {
+        var created = message["forum_topic_created"] as JsonObject;
+        var edited = message["forum_topic_edited"] as JsonObject;
+        if ((created is null) == (edited is null) || message["chat"] is not JsonObject chatData ||
+            (string?)chatData["type"] != "supergroup" ||
+            (created ?? edited)?["name"] is not JsonValue title || !title.TryGetValue<string>(out var name) ||
+            !ValidTopicName(name)) return null;
+        var chat = Number(chatData["id"], -MaxId, -1);
+        var mid = Number(message["message_id"], 1, int.MaxValue);
+        var topic = Topic(message["message_thread_id"]) ?? (created is not null ? mid : (long?)null);
+        return topic is long thread && AllowsScope(bot, chat, thread)
+            ? new TelegramTopicUpdate(chat, thread, mid, name!) : null;
+    }
+
     // A batch is parsed completely before the caller opens the cursor transaction.
     public static TelegramBatch Normalize(BotConfig bot, JsonArray updates, long offset,
         Func<long, long?, long, bool> isOwnReply, Func<long, long, (bool Found, long? Topic)>? lookupMessage = null,
@@ -126,6 +148,7 @@ public static class TelegramIngress
         var seen = new HashSet<long>();
         var events = new List<JsonObject>();
         var rejected = new List<long>();
+        var topicUpdates = new List<TelegramTopicUpdate>();
         var acceptedTopics = new Dictionary<(long Chat, long Message), long?>();
         (bool Found, long? Topic) Lookup(long chat, long mid) =>
             acceptedTopics.TryGetValue((chat, mid), out var topic) ? (true, topic) : lookupMessage?.Invoke(chat, mid) ?? (false, null);
@@ -160,6 +183,11 @@ public static class TelegramIngress
             {
                 if (kinds.Length != 1 || update.Count != 2 || kinds[0].Value is not JsonObject payload)
                     throw new InvalidDataException("Ambiguous Telegram message.");
+                if (kind == "message" && (payload.ContainsKey("forum_topic_created") || payload.ContainsKey("forum_topic_edited")))
+                {
+                    if (ReadTopicUpdate(bot, payload) is { } topicUpdate) topicUpdates.Add(topicUpdate);
+                    continue;
+                }
                 ev = kind is "message_reaction" or "message_reaction_count"
                     ? ReadReaction(bot, payload, kind, updateId, LookupReaction, isOwnReply)
                     : ReadMessage(bot, payload, kind, updateId, mention, isOwnReply, Lookup);
@@ -182,7 +210,7 @@ public static class TelegramIngress
                 }
             }
         }
-        return new TelegramBatch(events, nextOffset) { RejectedUpdateIds = rejected };
+        return new TelegramBatch(events, nextOffset) { RejectedUpdateIds = rejected, TopicUpdates = topicUpdates };
     }
 
     private static JsonObject? ReadMessage(BotConfig bot, JsonObject message, string kind, long updateId,

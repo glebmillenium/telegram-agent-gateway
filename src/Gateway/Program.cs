@@ -309,7 +309,7 @@ public static class GatewayApp
                     if (input.Count != 1) throw new ApiError("invalid_arguments");
                     var routedId = Required(input, "event_id");
                     var captured = replies.Authorize(bot, routedId, source);
-                    var response = Rpc(id, (JsonObject)captured.Envelope.DeepClone());
+                    var response = Rpc(id, store.PresentWithTopicName(captured.Envelope));
                     var returnedText = captured.Envelope["data"]?["text"] is JsonValue value &&
                         value.TryGetValue<string>(out var text) ? text : null;
                     store.RecordRoutedEventRead(routedId, source.Id, returnedText ?? "");

@@ -12,6 +12,7 @@ public sealed class GatewayConfig
     public int Port { get; init; } = 8876;
     public string StateDirectory { get; set; } = "state/dotnet-sidecar";
     public List<BotConfig> Bots { get; init; } = [];
+    public List<TelegramTopicName> TopicNames { get; init; } = [];
     public string ApiBase => $"http://127.0.0.1:{Port}";
 
     public static GatewayConfig Load(string file, bool verifyRouteEnvironment = true)
@@ -75,6 +76,11 @@ public sealed class GatewayConfig
     {
         if (Port is < 1 or > 65535 || string.IsNullOrWhiteSpace(StateDirectory))
             throw new InvalidDataException("Invalid port or stateDirectory");
+        var configuredTopics = new HashSet<(long, long)>();
+        foreach (var topic in TopicNames)
+            if (topic.ChatId is >= 0 or < -TelegramIngress.MaxId || topic.TopicId is < 1 or > int.MaxValue ||
+                !TelegramIngress.ValidTopicName(topic.Name) || !configuredTopics.Add((topic.ChatId, topic.TopicId)))
+                throw new InvalidDataException("Invalid or duplicate Telegram topic name.");
         var ids = new HashSet<string>(StringComparer.Ordinal);
         var botTokens = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var usernames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -129,6 +135,8 @@ public sealed class GatewayConfig
     public static bool ValidId(string id) => Regex.IsMatch(id, @"\A[a-z][a-z0-9_]{0,63}\z");
     internal static bool ValidEnv(string name) => Regex.IsMatch(name, @"\A[A-Za-z_][A-Za-z0-9_]{0,127}\z");
 }
+
+public sealed record TelegramTopicName(long ChatId, long TopicId, string Name);
 
 public sealed class BotConfig
 {

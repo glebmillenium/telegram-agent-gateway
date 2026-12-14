@@ -26,6 +26,28 @@ public sealed class TelegramTests
     private static TelegramBatch One(BotConfig bot, JsonObject item, Func<long, long?, long, bool>? own = null) =>
         TelegramIngress.Normalize(bot, new JsonArray(item), 0, own ?? ((_, _, _) => false));
 
+    [Fact]
+    public void TopicServiceUpdatesAreCapturedWithoutRoutingAndOnlyForTheirScope()
+    {
+        var created = Update(1, "");
+        created["message"]!["message_id"] = 7;
+        created["message"]!["forum_topic_created"] = new JsonObject { ["name"] = "English" };
+        var renamed = Update(2, "");
+        renamed["message"]!["message_id"] = 18;
+        renamed["message"]!["forum_topic_edited"] = new JsonObject { ["name"] = "Bot profiles" };
+        var scopedOut = renamed.DeepClone().AsObject();
+        scopedOut["update_id"] = 3;
+        scopedOut["message"]!["message_thread_id"] = 8;
+        var iconOnly = renamed.DeepClone().AsObject();
+        iconOnly["update_id"] = 4;
+        iconOnly["message"]!["forum_topic_edited"] = new JsonObject { ["icon_custom_emoji_id"] = "123" };
+        var batch = TelegramIngress.Normalize(Bot(), new JsonArray(created, renamed, scopedOut, iconOnly), 0, (_, _, _) => false);
+        Assert.Empty(batch.Events);
+        Assert.Equal(5, batch.NextOffset);
+        Assert.Equal(new TelegramTopicUpdate(-123, 7, 7, "English"), batch.TopicUpdates[0]);
+        Assert.Equal(new TelegramTopicUpdate(-123, 7, 18, "Bot profiles"), batch.TopicUpdates[1]);
+        Assert.Equal(2, batch.TopicUpdates.Count);
+    }
     [Theory]
     [InlineData("https://example.test/ping@sample_bot")]
     [InlineData("user@sample_bot")]

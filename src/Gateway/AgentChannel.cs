@@ -16,7 +16,7 @@ public sealed partial class GatewayStore
             var result = new JsonArray();
             foreach (var row in rows.OfType<JsonObject>()) {
                 string id=(string)row["id"]!;
-                result.Add(new JsonObject{["event"]=JsonNode.Parse((string)row["body"]!),
+                result.Add(new JsonObject{["event"]=PresentWithTopicName((JsonObject)JsonNode.Parse((string)row["body"]!)!),
                     ["status"]=Status(id,bot)});
             }
             return result;
