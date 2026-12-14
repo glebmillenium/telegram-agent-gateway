@@ -2,7 +2,7 @@
 
 [One executable: server and CLI modes, and route configuration](GATEWAY-CLI.md).
 
-[Unified Windows logon startup, tray controls and rollback](docs/system-startup.md).
+[Windows gateway with built-in tray](docs/system-startup.md).
 
 Автономный шлюз на ASP.NET Core и .NET Generic Host. Принимает адресованные сообщения из разрешённых групп Telegram и ставит отдельное задание для каждого маршрута бота. Ответ сервиса проходит через loopback API и возвращается в исходную переписку. В `gateway.example.json` у Киры один маршрут `slack`, опрос Telegram выключен.
 

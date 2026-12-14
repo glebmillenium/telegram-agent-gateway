@@ -1,69 +1,39 @@
-# Gateway application startup on Windows
+# Windows desktop
 
-`TelegramGateway-CSharp-System` is the only enabled logon entry. It runs
-`production/Start-System.ps1 -RunController` from the installed runtime. The
-Start menu shortcut **Telegram Gateway** calls the same script without that
-switch and asks the controller to start or restore the application.
-
-The transport and tray remain separate component tasks:
-`TelegramGateway-CSharp` and `TelegramGateway-CSharp-Tray`. Their triggers and
-native failure retries are removed; the controller adopts existing stable
-processes without restarting them. The shipped transport, tray and credential
-launcher binaries/scripts stay unchanged. The tray's Stop/Start/Restart buttons
-and bot overview continue to use the original transport task.
-
-The controller observes task results and stable executable ownership. An
-unexpected failure is retried with bounded backoff (5 to 60 seconds, eight
-attempts per component). A normal tray exit or a task termination requested by
-the tray is intentional and is not compensated. Opening **Telegram Gateway**
-again explicitly restores both components. A new Windows logon also starts
-both. Intent is saved atomically in `production/system-state.json`, scoped to
-the current Windows logon so a controller crash does not undo a user's Stop.
-Disabled component tasks remain disabled. A foreign listener on the local API
-port prevents starting another transport.
-
-This installation targets the existing stable runtime at
-`D:\TelegramAgentGateway\dotnet-runtime`, with its local API at
-`127.0.0.1:8765`. It does not read credentials or message storage. The
-controller records only task/process status, intent and health metadata.
-
-## Install and rollback
-
-Use PowerShell 7 as the interactive user who owns the existing component
-tasks. Choose a new backup directory for each installation:
+Build the Windows variant of the gateway. It uses the same server and CLI as
+the headless build and adds the tray and bot overview to the same executable.
 
 ```powershell
-./scripts/system/Install-SystemStartup.ps1 `
-  -RuntimeDirectory D:\TelegramAgentGateway\dotnet-runtime `
-  -BackupDirectory D:\TelegramAgentGateway\startup-backup-YYYYMMDD-HHMMSS
+dotnet publish src/Gateway/Gateway.csproj -c Release -r win-x64 `
+  --self-contained true -p:GatewayDesktop=true -p:RestoreLockedMode=true
+Gateway.exe desktop --config C:\path\to\gateway.json
 ```
 
-Installation saves task XML, replaced startup files, the previous shortcut and
-stable component hashes before changing registration. It does not stop or
-start either component. Open **Telegram Gateway** afterward to activate the
-controller and adopt the running components. The installer refuses to replace
-an already running controller; stop only that controller before updating it.
+- Closing the overview with **×** hides the window. Telegram delivery continues.
+- Double-click the tray icon to reopen the overview and message history.
+- **Stop** stops the server inside the application; **Start** starts it again.
+  **Restart** stops and starts that server without replacing the process.
+- **Exit** stops the server and closes the application.
+- Use `--minimized` after the config path to start in the tray without opening the overview.
+- `serve --config` and `call` remain available without opening a window.
 
-To restore the saved startup registration:
+## Local checks
 
-```powershell
-./scripts/system/Restore-SystemStartup.ps1 `
-  -BackupDirectory D:\TelegramAgentGateway\startup-backup-YYYYMMDD-HHMMSS
-```
+With the published directory in $build, run these from the repository root.
+Both checks use their own loopback port and temporary SQLite state, with no bots.
 
-Rollback stops only the controller, restores its prior registration (if any),
-component task definitions, startup files and shortcut. It leaves the working
-transport and tray running. No secret, routing or message data is changed.
-The backup directory also contains a standalone copy of the rollback script.
+~~~powershell
+pwsh -NoProfile -File ./tests/desktop/Smoke.ps1 -GatewayExe "$build/Gateway.exe"
+dotnet run --project tests/desktop/DesktopChecks.csproj -c Release -p:GatewayBuild="$build" -- "$build"
+~~~
 
-Run isolated lifecycle checks with:
+## Switching an existing Windows installation
 
-```powershell
-pwsh -NoProfile -File ./tests/system/Startup.Tests.ps1
-```
-
-Live validation should adopt existing processes through the actual shortcut,
-check health and a single tray icon, exercise a normal tray exit and restore
-through that shortcut. Do not stop the working transport just to test startup.
-An actual logoff/login and live transport Stop/Restart require a suitable
-maintenance window; isolated checks cover the intentional-stop race.
+Keep the existing credential loader and configuration. Configure the loader
+to run `Gateway.exe desktop --config <file> --minimized` instead of `serve`.
+Use one interactive-user logon task or a Start menu shortcut to that loader.
+Before starting the desktop build, shut down the old controller and components
+so there is only one owner of the listening port and SQLite state. Remove the
+old component and controller task registrations only after verifying the new
+entry works. Do not copy or replace the configuration or SQLite state as part
+of installing the new executable.

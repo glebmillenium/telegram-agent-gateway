@@ -11,6 +11,12 @@ public static class Program
 {
     public static async Task<int> Main(string[] args)
     {
+#if GATEWAY_DESKTOP
+        if (args is ["desktop", "--config", var desktopConfig])
+            return await GatewayTray.DesktopEntry.RunAsync(desktopConfig, minimized: false);
+        if (args is ["desktop", "--config", var minimizedConfig, "--minimized"])
+            return await GatewayTray.DesktopEntry.RunAsync(minimizedConfig, minimized: true);
+#endif
         if (args.Length != 0 && args[0] == "call")
             return await GatewayCli.RunAsync(args[1..]);
         if (args.Length != 0 && args[0] == "serve")

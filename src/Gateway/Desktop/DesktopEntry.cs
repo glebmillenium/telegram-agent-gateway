@@ -1,30 +1,46 @@
-using System.Runtime.InteropServices;
+using System.Windows.Forms;
 
 namespace GatewayTray;
 
-internal static class Program
+internal static class DesktopEntry
 {
-    [STAThread]
-    static void Main(string[] args)
+    internal static Task<int> RunAsync(string file, bool minimized)
     {
-        if (args.Length is < 2 or > 3 || !int.TryParse(args[0], out var port) ||
-            port is < 1024 or > 65535 || !Path.IsPathFullyQualified(args[1]) ||
-            (args.Length == 3 && args[2] != "--overview"))
-            return;
-
-        ApplicationConfiguration.Initialize();
-        using var gateway = new GatewayStatus(port, args[1]);
-        if (args.Length == 3)
+        var result = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var thread = new Thread(() =>
         {
-            using var overview = new BotOverview(gateway);
-            Application.Run(overview);
-            return;
-        }
-
-        using var mutex = new Mutex(true, $"Local\\TelegramAgentGateway.DotNet.Tray.{port}", out var first);
-        if (!first) return;
-        using var tray = new GatewayStatusTray(gateway);
-        Application.Run(tray);
+            try
+            {
+                var config = TelegramGateway.GatewayConfig.Load(file);
+                using var mutex = new Mutex(true, $"Local\\TelegramAgentGateway.Desktop.{config.Port}", out var first);
+                if (!first) { result.SetResult(0); return; }
+                try
+                {
+                    Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
+                    Application.EnableVisualStyles();
+                    Application.SetCompatibleTextRenderingDefault(false);
+                    var host = new GatewayHost(config);
+                    try
+                    {
+                        using var gateway = new GatewayStatus(config, host);
+                        using var tray = new GatewayStatusTray(gateway);
+                        tray.Open(minimized);
+                        Application.Run(tray);
+                    }
+                    finally { host.DisposeAsync().AsTask().GetAwaiter().GetResult(); }
+                }
+                finally { mutex.ReleaseMutex(); }
+                result.SetResult(0);
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine($"Gateway desktop failed ({ex.GetType().Name}).");
+                result.SetResult(1);
+            }
+        });
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+        return result.Task;
     }
 }
 
@@ -46,6 +62,7 @@ internal sealed class GatewayStatusTray : ApplicationContext
     bool checking;
     bool changing;
     bool closing;
+    bool exiting;
 
     public GatewayStatusTray(GatewayStatus gateway)
     {
@@ -56,7 +73,7 @@ internal sealed class GatewayStatusTray : ApplicationContext
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("Обзор ботов", null, (_, _) => ShowOverview());
         menu.Items.Add("Обновить статус", null, async (_, _) => await Refresh());
-        menu.Items.Add("Выйти из трея", null, (_, _) => ExitThread());
+        menu.Items.Add("Выход", null, async (_, _) => await Quit());
         icon.ContextMenuStrip = menu;
         icon.Icon = attention;
         icon.Text = "Telegram-шлюз: проверка";
@@ -70,17 +87,51 @@ internal sealed class GatewayStatusTray : ApplicationContext
         timer.Start();
     }
 
+    internal void Open(bool minimized)
+    {
+        if (!minimized) ShowOverview();
+        Application.Idle += StartOnce;
+    }
+
+    async void StartOnce(object? sender, EventArgs e)
+    {
+        Application.Idle -= StartOnce;
+        await Change(GatewayCommand.Start);
+    }
+
+    async Task Quit()
+    {
+        if (exiting) return;
+        exiting = true;
+        timer.Stop();
+        menu.Enabled = false;
+        while (changing) await Task.Delay(50);
+        try { await gateway.Change(GatewayCommand.Stop, CancellationToken.None); }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"Gateway shutdown failed ({ex.GetType().Name}).");
+        }
+        ExitThread();
+    }
+
     void ShowOverview()
     {
         if (overview is { IsDisposed: false })
         {
             if (overview.WindowState == FormWindowState.Minimized)
                 overview.WindowState = FormWindowState.Normal;
+            overview.Show();
             overview.Activate();
             return;
         }
 
         overview = new BotOverview(gateway);
+        overview.FormClosing += (_, e) =>
+        {
+            if (exiting || e.CloseReason != CloseReason.UserClosing) return;
+            e.Cancel = true;
+            overview.Hide();
+        };
         overview.Show();
         overview.Activate();
     }
@@ -109,7 +160,7 @@ internal sealed class GatewayStatusTray : ApplicationContext
 
     async Task Change(GatewayCommand command)
     {
-        if (changing || closing) return;
+        if (changing || closing || exiting) return;
         changing = true;
         start.Enabled = stop.Enabled = restart.Enabled = false;
         status.Text = "Шлюз: выполняется команда…";
@@ -117,13 +168,10 @@ internal sealed class GatewayStatusTray : ApplicationContext
         icon.Icon = attention;
         try { await gateway.Change(command, lifetime.Token); }
         catch (OperationCanceledException) { }
-        catch (InvalidOperationException ex)
+        catch (Exception ex)
         {
-            if (!closing) MessageBox.Show(ex.Message, "Telegram-шлюз", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-        }
-        catch (COMException)
-        {
-            if (!closing) MessageBox.Show("Планировщик Windows не выполнил команду. Проверьте права на задачу шлюза.",
+            Console.Error.WriteLine($"Gateway command failed ({ex.GetType().Name}).");
+            if (!closing) MessageBox.Show("Команда не выполнена. Проверьте конфигурацию, журнал и порт шлюза.",
                 "Telegram-шлюз", MessageBoxButtons.OK, MessageBoxIcon.Warning);
         }
         finally

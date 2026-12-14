@@ -2,6 +2,16 @@
   <PropertyGroup>
     <RuntimeIdentifiers>win-x64</RuntimeIdentifiers>
   </PropertyGroup>
+  <PropertyGroup Condition="'$(GatewayDesktop)' == 'true'">
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <NuGetLockFilePath>packages.desktop.lock.json</NuGetLockFilePath>
+    <DisableWinExeOutputInference>true</DisableWinExeOutputInference>
+    <DefineConstants>$(DefineConstants);GATEWAY_DESKTOP</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(GatewayDesktop)' != 'true'">
+    <Compile Remove="Desktop/**/*.cs" />
+  </ItemGroup>
   <ItemGroup>
     <Reference Include="System.Security.Cryptography.ProtectedData">
       <HintPath>$(MSBuildToolsPath)/System.Security.Cryptography.ProtectedData.dll</HintPath>
