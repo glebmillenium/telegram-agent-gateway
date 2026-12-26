@@ -135,7 +135,9 @@ internal static class GroupChecks
         other.Enqueue([Message(1, 30, "Hello @bravo_bot")]);
         await wait(() => Seen(15, 6), "one listener plus one mentioned bot, no extra event on close");
         stop();
-        await wait(() => Task.FromResult(!tree.IsEnabled), "groups pause with the host");
+        var startButton = (System.Windows.Controls.Button)overview.FindName("StartButton")!;
+        await wait(() => Task.FromResult(!tree.IsEnabled && tree.Items.Count == 0 && startButton.IsEnabled),
+            "groups pause after the host releases the database");
         start();
         await wait(async () => await Seen(15, 6) && tree.IsEnabled && tree.Items.Count == 2, "restart preserves catalog and cursor");
         Topic().IsSelected = true;
