@@ -55,6 +55,43 @@ public sealed class UnifiedIngressTests
     }
 
     [Fact]
+    public void ForumTopicRootDoesNotAddressItsCreator()
+    {
+        var kira = Bot();
+        kira.Options["username"] = "kira_gateway_bot";
+        var erica = Bot();
+        erica.Options["username"] = "erica_gateway_bot";
+        var message = Message("@erica_gateway_bot hello");
+        var parent = JsonNode.Parse("""
+            {"message_id":7,"from":{"is_bot":true,"username":"kira_gateway_bot"},
+             "forum_topic_created":{"name":"ERP"}}
+            """)!.AsObject();
+        message["reply_to_message"] = parent;
+        TelegramBatch Read(BotConfig bot, bool all = false) =>
+            TelegramIngress.Normalize(bot, new JsonArray(Update(2, "message", message.DeepClone().AsObject())),
+                0, (_, _, _) => false, receiveAll: (_, _) => all);
+
+        Assert.Empty(Read(kira).Events);
+        Assert.Single(Read(erica).Events);
+        parent.Remove("forum_topic_created");
+        message["is_topic_message"] = true;
+        Assert.Empty(Read(kira).Events);
+        Assert.Single(Read(erica).Events);
+        Assert.Single(Read(kira, all: true).Events);
+        Assert.Single(Read(erica, all: true).Events);
+        message.Remove("is_topic_message");
+        message["chat"]!["is_forum"] = true;
+        Assert.Empty(Read(kira).Events);
+        message["text"] = "@kira_gateway_bot hello";
+        Assert.Single(Read(kira).Events);
+
+        message["text"] = "reply without a mention";
+        parent["message_id"] = 10;
+        Assert.Single(Read(kira).Events);
+        Assert.Empty(Read(erica).Events);
+    }
+
+    [Fact]
     public void EditsWithoutAMentionAndReactionsReachPriorRecipientInSameTopic()
     {
         var bot = Bot();

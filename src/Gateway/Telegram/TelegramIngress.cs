@@ -263,9 +263,14 @@ public static class TelegramIngress
         var end = 0;
         foreach (var rune in text.EnumerateRunes().Take(4000)) end += rune.Utf16SequenceLength;
         text = text[..end];
-        var reply = OptionalId(message["reply_to_message"]?["message_id"], 1, int.MaxValue);
-        var replyFromName = (string?)message["reply_to_message"]?["from"]?["username"];
-        var addressed = mention.IsMatch(text) || (reply.HasValue &&
+        var parent = message["reply_to_message"];
+        var reply = OptionalId(parent?["message_id"], 1, int.MaxValue);
+        // Telegram may attach a forum's topic-creation message as the implicit reply parent.
+        var topicRoot = parent?["forum_topic_created"] is not null ||
+            (topic is not null && reply == topic &&
+             ((bool?)message["is_topic_message"] == true || (bool?)message["chat"]?["is_forum"] == true));
+        var replyFromName = (string?)parent?["from"]?["username"];
+        var addressed = mention.IsMatch(text) || (reply.HasValue && !topicRoot &&
             (isOwnReply(chat, topic, reply.Value) || string.Equals(replyFromName, Name(bot), StringComparison.OrdinalIgnoreCase))) ||
             prior.Found || (edit && isOwnReply(chat, topic, mid)) || kind == "guest_message";
         if (!addressed && !(kind is "message" or "edited_message" && receiveAll?.Invoke(chat, topic) == true))
