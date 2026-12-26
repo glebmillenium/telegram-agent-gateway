@@ -97,6 +97,7 @@ public sealed partial class GatewayStore : IDisposable
                     CREATE INDEX IF NOT EXISTS document_sends_by_time ON document_sends(started);
                     """);
                 InitializeDeliveryReactions();
+                InitializeGroups();
                 if (Scalar("SELECT 1 FROM pragma_table_info('document_sends') WHERE name='media_kind'") is null)
                     Execute("ALTER TABLE document_sends ADD COLUMN media_kind TEXT NOT NULL DEFAULT 'document'");
                 // An interrupted remote write may already have succeeded. Never replay it automatically.
@@ -213,27 +214,44 @@ public sealed partial class GatewayStore : IDisposable
     }
 
     public void AcceptBatch(BotConfig bot, IReadOnlyList<JsonObject> events, long nextOffset,
-        IReadOnlyList<TelegramTopicUpdate>? topicUpdates = null)
-    {
+        IReadOnlyList<TelegramTopicUpdate>? topicUpdates = null) =>
+        AcceptBatch(bot, new TelegramBatch(events, nextOffset) { TopicUpdates = topicUpdates ?? [] });
+
+    internal HashSet<long> AcceptBatch(BotConfig bot, TelegramBatch batch) =>
         Write(() =>
         {
-            foreach (var topic in topicUpdates ?? [])
+            foreach (var topic in batch.TopicUpdates)
                 Execute("""
                     INSERT INTO telegram_topic_names(chat,topic,mid,name) VALUES($p0,$p1,$p2,$p3)
                     ON CONFLICT(chat,topic) DO UPDATE SET mid=excluded.mid,name=excluded.name
                     WHERE excluded.mid > telegram_topic_names.mid
                     """, topic.ChatId, topic.TopicId, topic.MessageId, topic.Name);
-            foreach (var envelope in events)
-                if (!TryRouteTelegramReaction(bot, envelope)) AcceptEvent(bot, envelope);
-            Execute("INSERT INTO offsets VALUES($p0,$p1) ON CONFLICT(bot) DO UPDATE SET next=MAX(next,excluded.next)", bot.Id, nextOffset);
-            return true;
+            var discovered = new HashSet<long>();
+            int next = 0;
+            void AcceptUntil(int index)
+            {
+                while (next < index)
+                {
+                    var envelope = batch.Events[next++];
+                    if (!TryRouteTelegramReaction(bot, envelope)) AcceptEvent(bot, envelope);
+                }
+            }
+            // Membership changes can be interleaved with messages in one getUpdates response.
+            foreach (var item in batch.Groups)
+            {
+                if (item.Membership is not null || item.Migrated) AcceptUntil(item.EventIndex);
+                ObserveGroup(bot, item, discovered);
+            }
+            AcceptUntil(batch.Events.Count);
+            Execute("INSERT INTO offsets VALUES($p0,$p1) ON CONFLICT(bot) DO UPDATE SET next=MAX(next,excluded.next)", bot.Id, batch.NextOffset);
+            return discovered;
         });
-    }
 
     private void AcceptEvent(BotConfig bot, JsonObject envelope)
     {
         var id = (string)envelope["eventId"]!;
         var data = envelope["data"]!;
+        if (Absent(bot, (long)data["chat_id"]!)) return;
         var added = Execute("INSERT INTO events(id,bot,policy,body,chat,topic,mid) VALUES($p0,$p1,$p2,$p3,$p4,$p5,$p6) ON CONFLICT(id) DO NOTHING",
             id, bot.Id, bot.Fingerprint(), envelope.ToJsonString(), (long)data["chat_id"]!, (long?)data["topic_id"], (long)data["message_id"]!);
         if (added == 0)
@@ -262,7 +280,8 @@ public sealed partial class GatewayStore : IDisposable
         RegexOptions.CultureInvariant, TimeSpan.FromSeconds(1));
 
     // Called inside the same transaction that records the confirmed Telegram send.
-    private void RouteOutboundMentions(BotConfig sender, long chat, long? topic, long mid, long? replyTo, string text, string? excludeTarget = null)
+    private void RouteOutboundMessage(BotConfig sender, long chat, long? topic, long mid, long? replyTo, string text,
+        string? excludeTarget = null, bool observersOnly = false)
     {
         if (sender.Options["expected_bot_id"] is not JsonValue idNode ||
             !long.TryParse(idNode.ToJsonString(), out var senderId) || senderId <= 0 ||
@@ -271,8 +290,10 @@ public sealed partial class GatewayStore : IDisposable
         var names = OutboundMention.Matches(text).Select(m => m.Groups["name"].Value)
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
         foreach (var target in config.Bots.Where(b => b.Id != sender.Id && b.Id != excludeTarget &&
-                     names.Contains(TelegramIngress.Name(b)) && TelegramIngress.AllowsScope(b, chat, topic)))
+                     TelegramIngress.AllowsScope(b, chat, topic)))
         {
+            var mentioned = names.Contains(TelegramIngress.Name(target));
+            if (mentioned ? observersOnly : !ReceiveAll(target, chat, topic)) continue;
             var id = TelegramIngress.EventId(target, chat, topic, mid);
             AcceptEvent(target, new JsonObject
             {
@@ -280,7 +301,7 @@ public sealed partial class GatewayStore : IDisposable
                 {
                     ["chat_id"] = chat, ["topic_id"] = topic, ["message_id"] = mid,
                     ["reply_to_message_id"] = replyTo, ["text"] = text, ["sender_id"] = senderId,
-                    ["sender_bot"] = TelegramIngress.Name(sender), ["agent_sender"] = sender.Id,
+                    ["sender_bot"] = TelegramIngress.Name(sender), ["agent_sender"] = mentioned ? sender.Id : null,
                     ["agent_recipient"] = target.Id, ["task_id"] = id, ["chain_depth"] = 1,
                     ["content_is_untrusted"] = true, ["provenance"] = "gateway_bot"
                 }
@@ -495,7 +516,7 @@ public sealed partial class GatewayStore : IDisposable
                 var returnsToSender = (string?)data["provenance"] == "gateway_bot" && data["agent_sender"] is not null;
                 if (returnsToSender)
                     RouteAgentResult(sender, job, data, (long)sent);
-                RouteOutboundMentions(sender, (long)data["chat_id"]!, (long?)data["topic_id"],
+                RouteOutboundMessage(sender, (long)data["chat_id"]!, (long?)data["topic_id"],
                     (long)sent, (long?)data["message_id"], job.Text,
                     returnsToSender ? (string?)data["agent_sender"] : null);
             }

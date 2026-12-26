@@ -38,6 +38,7 @@ internal partial class BotOverview : Window
         Tabs.SelectionChanged += async (_, e) =>
         {
             if (!ReferenceEquals(e.Source, Tabs)) return;
+            if (ReferenceEquals(Tabs.SelectedItem, GroupTab)) LoadGroups();
             if (ReferenceEquals(Tabs.SelectedItem, ProfileTab)) await RefreshProfiles();
             if (ReferenceEquals(Tabs.SelectedItem, JournalTab))
             {
@@ -45,6 +46,8 @@ internal partial class BotOverview : Window
                 await LoadPage(page);
             }
         };
+        GroupTree.SelectedItemChanged += (_, _) => ShowMembers();
+        GroupRefresh.Click += async (_, _) => await RefreshMembers();
         ProfileRefresh.Click += async (_, _) => await RefreshProfiles();
         ProfileGrid.SelectionChanged += (_, _) => ShowProfile(ProfileGrid.SelectedItem as BotProfile);
         BotFilter.SelectionChanged += async (_, _) => { if (!updating) await LoadPage(0); };
@@ -115,6 +118,12 @@ internal partial class BotOverview : Window
     {
         StartButton.IsEnabled = snapshot?.CanStart ?? false;
         StopButton.IsEnabled = RestartButton.IsEnabled = snapshot?.CanStop ?? false;
+        if (ReferenceEquals(Tabs.SelectedItem, GroupTab))
+        {
+            if (snapshot is null) GroupPanel.IsEnabled = false;
+            else if (!GroupPanel.IsEnabled && snapshot.Running || !snapshot.Running && GroupTree.Items.Count != 0)
+                LoadGroups();
+        }
         GatewayState.Text = snapshot?.Label ?? "Выполняется команда";
         StatusDot.Fill = new SolidColorBrush(snapshot is null ? Color.FromRgb(248, 202, 116) :
             snapshot.Healthy ? Color.FromRgb(84, 226, 164) :

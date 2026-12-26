@@ -9,7 +9,7 @@ public sealed partial class TelegramTransport
     // This is a receipt from the gateway route, never an assertion of model attention.
     internal async Task SetDeliveryReactionAsync(BotConfig bot, StoredEvent message, CancellationToken ct)
     {
-        if (!EventAccess.Allows(bot, message) || message.Envelope["data"] is not JsonObject data)
+        if (!EventAccess.Allows(store, bot, message) || message.Envelope["data"] is not JsonObject data)
             throw new TelegramRejectedException("Telegram delivery reaction is not authorized.");
         var endpoint = await VerifiedEndpointAsync(bot, ct);
         var request = new JsonObject

@@ -132,7 +132,8 @@ internal sealed class AgentChannel(GatewayConfig config, GatewayStore store, Sta
             topic=prior.Topic==0 ? null : prior.Topic;
             idempotency=prior.Task;
         }
-        if (!TelegramIngress.AllowsScope(bot,chat,topic) || targets.Any(target => !TelegramIngress.AllowsScope(target,chat,topic)))
+        if (!TelegramIngress.AllowsScope(bot,chat,topic) || store.Absent(bot,chat) ||
+            targets.Any(target => !TelegramIngress.AllowsScope(target,chat,topic) || store.Absent(target,chat)))
             throw new ApiError("agent_target_unavailable",403);
         var agentSource = new ReplySource("agent_channel",source.TokenEnv,StandingChat:chat,StandingTopic:topic ?? 0);
         var write = await standing.CallAsync(bot,agentSource,"send_message",

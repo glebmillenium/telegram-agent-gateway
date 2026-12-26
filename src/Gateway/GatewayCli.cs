@@ -9,7 +9,7 @@ internal static class GatewayCli
 {
     internal static async Task<int> RunAsync(string[] args)
     {
-        if (args is not [var bot, var operation] || bot is not ("ada" or "linus" or "alan" or "atlas" or "kira" or "sofi") ||
+        if (args is not [var bot, var operation] || bot is not ("ada" or "linus" or "alan" or "atlas" or "kira" or "sofi" or "erica") ||
             operation is not ("ping" or "get_routed_event" or "reply_to_routed_event" or "get_routed_event_status" or "send_agent_message" or "get_agent_inbox" or "reply_to_agent_event" or "get_agent_event_status" or "send_message" or "get_attachment" or "send_document" or "get_document_status" or "reply_visual"))
         {
             Console.Error.WriteLine("Usage: Gateway call <bot> <operation>; arguments JSON on stdin (except ping and get_agent_inbox).");

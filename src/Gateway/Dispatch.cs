@@ -6,8 +6,9 @@ namespace TelegramGateway;
 
 internal static class EventAccess
 {
-    internal static bool Allows(BotConfig bot, StoredEvent ev) =>
-        ev.Bot == bot.Id && ev.Fingerprint == bot.Fingerprint() && TelegramIngress.CanReply(bot, ev.Envelope);
+    internal static bool Allows(GatewayStore? store, BotConfig bot, StoredEvent ev) =>
+        ev.Bot == bot.Id && ev.Fingerprint == bot.Fingerprint() && TelegramIngress.CanReply(bot, ev.Envelope) &&
+        store?.Absent(bot, (long)ev.Envelope["data"]!["chat_id"]!) != true;
 }
 
 public sealed class RouteWorker(GatewayConfig config, GatewayStore store, IEnumerable<IRouteAdapter> adapters,
@@ -36,7 +37,7 @@ public sealed class RouteWorker(GatewayConfig config, GatewayStore store, IEnume
     {
         if (route.Type == "codex" && store.NextCallback(bot.Id, route.Id) is {} callback)
         {
-            if (!EventAccess.Allows(bot, callback.Event))
+            if (!EventAccess.Allows(store, bot, callback.Event))
             {
                 store.FinishCallback(callback, "revoked");
                 return true;
@@ -58,7 +59,7 @@ public sealed class RouteWorker(GatewayConfig config, GatewayStore store, IEnume
 
         var job = store.ClaimDelivery(bot.Id, route.Id);
         if (job == null) return false;
-        if (!EventAccess.Allows(bot, job.Event))
+        if (!EventAccess.Allows(store, bot, job.Event))
         {
             store.FinishDelivery(job.EventId, route.Id, "revoked", null, "policy_changed");
             return true;
@@ -98,7 +99,7 @@ public sealed class ReplyService(GatewayConfig config, GatewayStore store, Teleg
 {
     public StoredEvent Authorize(BotConfig bot, string id, ReplySource? source = null)
     {
-        if (!Regex.IsMatch(id, @"\A[A-Za-z0-9_.:-]{1,128}\z") || store.Event(id) is not {} ev || !EventAccess.Allows(bot, ev))
+        if (!Regex.IsMatch(id, @"\A[A-Za-z0-9_.:-]{1,128}\z") || store.Event(id) is not {} ev || !EventAccess.Allows(store, bot, ev))
             throw new ApiError("event_unavailable", 404);
         if (source?.WebhookRoute is { } route && !store.IsRoutedEvent(id, route))
             throw new ApiError("event_unavailable", 404);
@@ -134,7 +135,7 @@ public sealed class ReplyService(GatewayConfig config, GatewayStore store, Teleg
     public async Task SendAsync(ReplyJob job, CancellationToken ct)
     {
         var bot = config.Bots.FirstOrDefault(b => b.Id == job.Event.Bot);
-        if (bot == null || !bot.EffectiveReplySources.Any(s => s.Id == job.Source) || !EventAccess.Allows(bot, job.Event))
+        if (bot == null || !bot.EffectiveReplySources.Any(s => s.Id == job.Source) || !EventAccess.Allows(store, bot, job.Event))
         {
             store.FinishReply(job, "revoked", null, "policy_changed");
             return;

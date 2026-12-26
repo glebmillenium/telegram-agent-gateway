@@ -69,9 +69,9 @@ public sealed partial class GatewayStore
         {
             var message = TelegramIngress.Number(receipt["message_id"],1,int.MaxValue);
             Execute("INSERT OR IGNORE INTO verified_outbound VALUES($p0,$p1,$p2,$p3)",bot.Id,draft.Chat,draft.Topic,message);
-            // send_agent_message already creates its own target event.
-            if (source.Id != "agent_channel")
-                RouteOutboundMentions(bot, draft.Chat, draft.Topic == 0 ? null : draft.Topic, message, null, draft.Text);
+            // send_agent_message creates its own request events for the named recipients.
+            RouteOutboundMessage(bot, draft.Chat, draft.Topic == 0 ? null : draft.Topic, message, null, draft.Text,
+                observersOnly: source.Id == "agent_channel");
         }
         return count;
     });

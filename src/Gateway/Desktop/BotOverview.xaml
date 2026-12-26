@@ -159,6 +159,46 @@
                              BorderBrush="#DDE7F4" AutomationProperties.Name="Подробности сообщения"/>
                 </Grid>
             </TabItem>
+            <TabItem x:Name="GroupTab" Header="Группы и топики">
+                <Grid x:Name="GroupPanel" Margin="15">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="*"/>
+                        <RowDefinition Height="Auto"/>
+                    </Grid.RowDefinitions>
+                    <DockPanel Margin="0,0,0,12">
+                        <Button x:Name="GroupRefresh" DockPanel.Dock="Right" Content="Обновить членство"/>
+                        <TextBlock x:Name="GroupTitle" FontSize="19" FontWeight="SemiBold" VerticalAlignment="Center"
+                                   TextTrimming="CharacterEllipsis"/>
+                    </DockPanel>
+                    <Grid Grid.Row="1">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="26*" MinWidth="155"/>
+                            <ColumnDefinition Width="12"/>
+                            <ColumnDefinition Width="74*"/>
+                        </Grid.ColumnDefinitions>
+                        <TreeView x:Name="GroupTree" Padding="5,8" BorderBrush="#DDE7F4"
+                                  AutomationProperties.Name="Группы и топики"/>
+                        <DataGrid x:Name="MemberGrid" Grid.Column="2" AutomationProperties.Name="Боты группы">
+                            <DataGrid.Columns>
+                                <DataGridTextColumn Header="Бот" Binding="{Binding Id}" Width="1*" MinWidth="75"/>
+                                <DataGridTextColumn Header="Членство" Binding="{Binding State}" Width="1.25*" MinWidth="120"/>
+                                <DataGridTemplateColumn Header="Получать все сообщения" Width="200">
+                                    <DataGridTemplateColumn.CellTemplate>
+                                        <DataTemplate>
+                                            <CheckBox HorizontalAlignment="Center" VerticalAlignment="Center"
+                                                      IsEnabled="{Binding Enabled}" IsChecked="{Binding All, Mode=OneWay}"
+                                                      Click="ReceiveAllClick" AutomationProperties.Name="{Binding Id}"/>
+                                        </DataTemplate>
+                                    </DataGridTemplateColumn.CellTemplate>
+                                </DataGridTemplateColumn>
+                                <DataGridTextColumn Header="Проверено" Binding="{Binding Time}" Width="145"/>
+                            </DataGrid.Columns>
+                        </DataGrid>
+                    </Grid>
+                    <TextBlock x:Name="GroupHint" Grid.Row="2" Foreground="#47628A" Margin="0,12,0,0" TextWrapping="Wrap"/>
+                </Grid>
+            </TabItem>
             <TabItem x:Name="ProfileTab" Header="Профили ботов">
                 <Grid Margin="15">
                     <Grid.RowDefinitions>

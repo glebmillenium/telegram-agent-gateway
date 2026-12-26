@@ -35,7 +35,10 @@ text requests are not reconstructed.
 ## Local checks
 
 With the published directory in $build, run these from the repository root.
-Both checks use their own loopback port and temporary SQLite state, with no bots.
+Both checks use their own loopback ports and temporary SQLite state. DesktopChecks also
+exercises the WPF group tree, per-topic subscriptions, member refresh and host restart
+against a loopback Telegram fixture with two disposable bot identities. Neither check
+uses production bot credentials or sends to Telegram.
 
 ~~~powershell
 pwsh -NoProfile -File ./tests/desktop/Smoke.ps1 -GatewayExe "$build/Gateway.exe"
@@ -56,6 +59,12 @@ time limit. It opens the desktop gateway with the adjacent configuration but
 does not show the overview until requested. Stop the old controller and
 components before starting it on the production port. Once the new process
 owns that port and health is confirmed, keep the old tasks disabled.
+
+The group catalog adds SQLite tables in place. Keep the existing state directory, JSON
+and DPAPI file. Close the old process using **Exit** before replacing the published
+files. For rollback, close the new process and restore the previous application files.
+Keep the current database so accepted events, replies and polling offsets are not replayed.
+
 ## Read-only bot profile catalog
 
 To enable the **Профили ботов** view, set the optional

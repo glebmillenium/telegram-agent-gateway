@@ -9,8 +9,12 @@ namespace TelegramGateway;
 
 public sealed record TelegramTopicUpdate(long ChatId, long TopicId, long MessageId, string Name);
 
+internal sealed record GroupObservation(long Chat, string Type, string? Title, long? Topic,
+    string? TopicName, string? TopicState, long MessageId, string? Membership, bool Migrated, int EventIndex);
+
 public sealed record TelegramBatch(IReadOnlyList<JsonObject> Events, long NextOffset)
 {
+    internal List<GroupObservation> Groups { get; init; } = [];
     public IReadOnlyList<long> RejectedUpdateIds { get; init; } = [];
     public IReadOnlyList<TelegramTopicUpdate> TopicUpdates { get; init; } = [];
 }
@@ -124,30 +128,42 @@ public static class TelegramIngress
         !string.IsNullOrWhiteSpace(name) && name.EnumerateRunes().Count() <= 128 &&
         !name.Any(char.IsControl);
 
-    private static TelegramTopicUpdate? ReadTopicUpdate(BotConfig bot, JsonObject message)
+    internal static string? MemberStatus(JsonNode? member) => (string?)member?["status"] switch
     {
-        var created = message["forum_topic_created"] as JsonObject;
-        var edited = message["forum_topic_edited"] as JsonObject;
-        if ((created is null) == (edited is null) || message["chat"] is not JsonObject chatData ||
-            (string?)chatData["type"] != "supergroup" ||
-            (created ?? edited)?["name"] is not JsonValue title || !title.TryGetValue<string>(out var name) ||
-            !ValidTopicName(name)) return null;
-        var chat = Number(chatData["id"], -MaxId, -1);
-        var mid = Number(message["message_id"], 1, int.MaxValue);
-        var topic = Topic(message["message_thread_id"]) ?? (created is not null ? mid : (long?)null);
-        return topic is long thread && AllowsScope(bot, chat, thread)
-            ? new TelegramTopicUpdate(chat, thread, mid, name!) : null;
+        "restricted" => (bool?)member["is_member"] switch { true => "restricted", false => "left", null => null },
+        "member" or "administrator" or "creator" or "left" or "kicked" => (string?)member["status"],
+        _ => null
+    };
+
+    private static GroupObservation? Observe(JsonObject payload, string kind, int eventIndex)
+    {
+        if (payload["chat"] is not JsonObject chat) throw new InvalidDataException("Missing Telegram chat.");
+        if ((string?)chat["type"] is not ("group" or "supergroup")) return null;
+        var id = Number(chat["id"], -MaxId, -1);
+        var created = payload["forum_topic_created"];
+        var topicState = created is not null || payload["forum_topic_reopened"] is not null ? "active" :
+            payload["forum_topic_closed"] is not null ? "closed" : null;
+        var mid = kind == "my_chat_member" ? 0 : Number(payload["message_id"], 0, int.MaxValue);
+        var topic = Topic(payload["message_thread_id"]) ?? (created is not null && mid > 0 ? mid : (long?)null);
+        var title = (created ?? payload["forum_topic_edited"])?["name"] is JsonValue value &&
+            value.TryGetValue<string>(out var name) && ValidTopicName(name) ? name : null;
+        // my_chat_member is Telegram's update about the polling bot itself.
+        var membership = kind == "my_chat_member" ? MemberStatus(payload["new_chat_member"]) : null;
+        return new(id, (string)chat["type"]!, (string?)payload["new_chat_title"] ?? (string?)chat["title"],
+            topic, title, topicState, mid, membership, payload["migrate_to_chat_id"] is not null, eventIndex);
     }
 
     // A batch is parsed completely before the caller opens the cursor transaction.
     public static TelegramBatch Normalize(BotConfig bot, JsonArray updates, long offset,
         Func<long, long?, long, bool> isOwnReply, Func<long, long, (bool Found, long? Topic)>? lookupMessage = null,
-        Func<long, long, (bool Found, long? Topic)>? lookupReactionMessage = null)
+        Func<long, long, (bool Found, long? Topic)>? lookupReactionMessage = null,
+        Func<long, long?, bool>? receiveAll = null)
     {
         if (offset < 0 || updates.Count > 100) throw new InvalidDataException("Invalid Telegram batch.");
         var seen = new HashSet<long>();
         var events = new List<JsonObject>();
         var rejected = new List<long>();
+        var groups = new List<GroupObservation>();
         var topicUpdates = new List<TelegramTopicUpdate>();
         var acceptedTopics = new Dictionary<(long Chat, long Message), long?>();
         (bool Found, long? Topic) Lookup(long chat, long mid) =>
@@ -175,7 +191,7 @@ public static class TelegramIngress
             nextOffset = Math.Max(nextOffset, updateId + 1);
             var kinds = update.Where(entry => entry.Key is "message" or "edited_message" or
                 "business_message" or "edited_business_message" or "guest_message" or
-                "message_reaction" or "message_reaction_count").ToArray();
+                "message_reaction" or "message_reaction_count" or "my_chat_member").ToArray();
             if (kinds.Length == 0) continue;
             var kind = kinds[0].Key;
             JsonObject? ev;
@@ -183,14 +199,24 @@ public static class TelegramIngress
             {
                 if (kinds.Length != 1 || update.Count != 2 || kinds[0].Value is not JsonObject payload)
                     throw new InvalidDataException("Ambiguous Telegram message.");
+                if (Observe(payload, kind, events.Count) is not { } observed) continue;
+                groups.Add(observed);
+                if (kind == "my_chat_member" || observed.MessageId == 0 || observed.Migrated ||
+                    payload.ContainsKey("new_chat_title") || payload.ContainsKey("migrate_from_chat_id") ||
+                    payload.ContainsKey("new_chat_members") || payload.ContainsKey("left_chat_member") ||
+                    payload.ContainsKey("forum_topic_closed") || payload.ContainsKey("forum_topic_reopened") ||
+                    payload.ContainsKey("general_forum_topic_hidden") || payload.ContainsKey("general_forum_topic_unhidden"))
+                    continue;
                 if (kind == "message" && (payload.ContainsKey("forum_topic_created") || payload.ContainsKey("forum_topic_edited")))
                 {
-                    if (ReadTopicUpdate(bot, payload) is { } topicUpdate) topicUpdates.Add(topicUpdate);
+                    if (observed is { Type: "supergroup", Topic: long thread, TopicName: string title } &&
+                        AllowsScope(bot, observed.Chat, thread))
+                        topicUpdates.Add(new(observed.Chat, thread, observed.MessageId, title));
                     continue;
                 }
                 ev = kind is "message_reaction" or "message_reaction_count"
-                    ? ReadReaction(bot, payload, kind, updateId, LookupReaction, isOwnReply)
-                    : ReadMessage(bot, payload, kind, updateId, mention, isOwnReply, Lookup);
+                    ? ReadReaction(bot, payload, observed, kind, updateId, LookupReaction, isOwnReply)
+                    : ReadMessage(bot, payload, observed, kind, updateId, mention, isOwnReply, Lookup, receiveAll);
             }
             catch (Exception failure) when (failure is InvalidDataException or InvalidOperationException or
                 FormatException or RegexMatchTimeoutException)
@@ -210,21 +236,19 @@ public static class TelegramIngress
                 }
             }
         }
-        return new TelegramBatch(events, nextOffset) { RejectedUpdateIds = rejected, TopicUpdates = topicUpdates };
+        return new TelegramBatch(events, nextOffset) { RejectedUpdateIds = rejected, TopicUpdates = topicUpdates, Groups = groups };
     }
 
-    private static JsonObject? ReadMessage(BotConfig bot, JsonObject message, string kind, long updateId,
-        Regex mention, Func<long, long?, long, bool> isOwnReply, Func<long, long, (bool Found, long? Topic)> lookup)
+    private static JsonObject? ReadMessage(BotConfig bot, JsonObject message, GroupObservation observed, string kind, long updateId,
+        Regex mention, Func<long, long?, long, bool> isOwnReply, Func<long, long, (bool Found, long? Topic)> lookup,
+        Func<long, long?, bool>? receiveAll)
     {
-        if (message["chat"] is not JsonObject sourceChat) throw new InvalidDataException("Missing Telegram chat.");
-        if (sourceChat["type"]?.GetValue<string>() is not ("group" or "supergroup")) return null;
-        var chat = Number(sourceChat["id"], -MaxId, -1);
-        var topic = Topic(message["message_thread_id"]);
+        var chat = observed.Chat;
+        var topic = observed.Topic;
         if (message.ContainsKey("is_topic_message") &&
             (message["is_topic_message"] is not JsonValue flag || !flag.TryGetValue<bool>(out var isTopic) || (isTopic && topic is null)))
             throw new InvalidDataException("Inconsistent Telegram topic.");
-        var mid = Number(message["message_id"], 0, int.MaxValue);
-        if (mid == 0) return null; // Telegram has not assigned a replyable ID yet.
+        var mid = observed.MessageId;
         var edit = kind is "edited_message" or "edited_business_message";
         var prior = kind == "edited_message" ? lookup(chat, mid) : (Found: false, Topic: (long?)null);
         if (prior.Found && topic is null) topic = prior.Topic;
@@ -244,7 +268,8 @@ public static class TelegramIngress
         var addressed = mention.IsMatch(text) || (reply.HasValue &&
             (isOwnReply(chat, topic, reply.Value) || string.Equals(replyFromName, Name(bot), StringComparison.OrdinalIgnoreCase))) ||
             prior.Found || (edit && isOwnReply(chat, topic, mid)) || kind == "guest_message";
-        if (!addressed) return null;
+        if (!addressed && !(kind is "message" or "edited_message" && receiveAll?.Invoke(chat, topic) == true))
+            return null;
 
         var senderChat = OptionalId(message["sender_chat"]?["id"], -MaxId, -1);
         var sender = senderChat ?? OptionalId(message["from"]?["id"], 1, MaxId);
@@ -266,13 +291,11 @@ public static class TelegramIngress
         return envelope;
     }
 
-    private static JsonObject? ReadReaction(BotConfig bot, JsonObject reaction, string kind, long updateId,
+    private static JsonObject? ReadReaction(BotConfig bot, JsonObject reaction, GroupObservation observed, string kind, long updateId,
         Func<long, long, (bool Found, long? Topic)> lookup, Func<long, long?, long, bool> isOwnReply)
     {
-        if (reaction["chat"] is not JsonObject sourceChat ||
-            sourceChat["type"]?.GetValue<string>() is not ("group" or "supergroup")) return null;
-        var chat = Number(sourceChat["id"], -MaxId, -1);
-        var mid = Number(reaction["message_id"], 1, int.MaxValue);
+        var chat = observed.Chat;
+        var mid = observed.MessageId;
         // Telegram omits the topic from reactions. Recover it from the stored message
         // rather than mistakenly posting an event from a forum topic in General.
         var parent = lookup(chat, mid);

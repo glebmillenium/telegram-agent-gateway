@@ -21,7 +21,7 @@ public sealed class TelegramRejectedException(string message, int? code = null, 
 
 public sealed class TelegramUncertainException() : Exception("Telegram send outcome is unknown.");
 
-public sealed partial class TelegramTransport(HttpClient http)
+public sealed partial class TelegramTransport(HttpClient http, GatewayStore? store = null)
 {
     private const int MaxResponseBytes = 2 * 1024 * 1024;
     private readonly ConcurrentDictionary<string, string> verified = new(StringComparer.Ordinal);
@@ -88,6 +88,10 @@ public sealed partial class TelegramTransport(HttpClient http)
                 string? reason = mutatesTelegram && code == 400 && hasReply &&
                     body["description"] is JsonValue desc && desc.TryGetValue<string>(out var description) &&
                     MissingReplyParent(description) ? "telegram_reply_parent_missing" : null;
+                if (method is "getChat" or "getChatMember" && code == 403 && (string?)body["description"] is { } message &&
+                    (message.Contains("bot was kicked", StringComparison.OrdinalIgnoreCase) ||
+                     message.Contains("bot is not a member", StringComparison.OrdinalIgnoreCase)))
+                    reason = "not_member";
                 bool safeReadRetry = !mutatesTelegram && ((int)res.StatusCode >= 500 || code is >= 500);
                 throw new TelegramRejectedException("Telegram explicitly rejected the request.", code, retry,
                     reason ?? (safeReadRetry ? "telegram_preflight_unavailable" : null), safeReadRetry);
@@ -181,19 +185,48 @@ public sealed partial class TelegramTransport(HttpClient http)
             TelegramIngress.Number(scope?["chat_id"], -TelegramIngress.MaxId, -1)).Distinct();
         foreach (var chatId in chatIds)
         {
-            var chat = await RequestAsync(endpoint, "getChat", new JsonObject { ["chat_id"] = chatId }, 10, ct);
+            JsonNode chat;
+            try { chat = await RequestAsync(endpoint, "getChat", new JsonObject { ["chat_id"] = chatId }, 10, ct); }
+            catch (TelegramRejectedException error) when (error.Reason == "not_member")
+            {
+                store?.RecordMember(bot, chatId, "left", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+                throw;
+            }
             if (TelegramIngress.Number(chat["id"], -TelegramIngress.MaxId, -1) != chatId ||
                 chat["type"]?.GetValue<string>() is not ("group" or "supergroup") ||
                 !string.IsNullOrEmpty(chat["username"]?.GetValue<string>()) ||
                 chat["active_usernames"] is JsonArray { Count: > 0 })
                 throw new TelegramRejectedException("Telegram private group identity does not match.");
-            var member = await RequestAsync(endpoint, "getChatMember", new JsonObject { ["chat_id"] = chatId, ["user_id"] = botId }, 10, ct);
-            if (TelegramIngress.Number(member["user"]?["id"], 1, TelegramIngress.MaxId) != botId ||
-                member["status"]?.GetValue<string>() is not ("member" or "administrator" or "creator"))
+            var status = await CheckMembershipAsync(bot, chatId, ct, chat);
+            if (status is not ("member" or "administrator" or "creator"))
                 throw new TelegramRejectedException("Telegram bot is not a member of the configured group.");
         }
         verified[bot.Id] = key;
         return endpoint;
+    }
+
+    internal async Task<string?> CheckMembershipAsync(BotConfig bot, long chatId, CancellationToken ct, JsonNode? chat = null)
+    {
+        var started = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        string? status = null;
+        try
+        {
+            var (endpoint, botId) = Credentials(bot);
+            var member = await RequestAsync(endpoint, "getChatMember",
+                new JsonObject { ["chat_id"] = chatId, ["user_id"] = botId }, 10, ct);
+            if (TelegramIngress.Number(member["user"]?["id"], 1, TelegramIngress.MaxId) == botId)
+                status = TelegramIngress.MemberStatus(member);
+        }
+        catch (TelegramRejectedException error) when (error.Reason == "not_member") { status = "left"; }
+        catch (Exception error) when (error is TelegramRejectedException or InvalidDataException or InvalidOperationException)
+        {
+            if (chat is not null) throw;
+        }
+        finally
+        {
+            if (!ct.IsCancellationRequested) store?.RecordMember(bot, chatId, status, started, chat);
+        }
+        return status;
     }
 
     public async Task VerifyConnectionAsync(BotConfig bot, CancellationToken ct) =>
@@ -208,11 +241,12 @@ public sealed partial class TelegramTransport(HttpClient http)
         {
             ["offset"] = offset, ["limit"] = 100, ["timeout"] = 25,
             ["allowed_updates"] = new JsonArray("message", "edited_message", "business_message",
-                "edited_business_message", "guest_message", "message_reaction", "message_reaction_count")
+                "edited_business_message", "guest_message", "message_reaction", "message_reaction_count", "my_chat_member")
         };
         var result = await RequestAsync(endpoint, "getUpdates", request, 35, ct);
         if (result is not JsonArray updates) throw new TelegramRejectedException("Invalid Telegram update batch.");
-        return TelegramIngress.Normalize(bot, updates, offset, isOwnReply, lookupMessage, lookupReactionMessage);
+        return TelegramIngress.Normalize(bot, updates, offset, isOwnReply, lookupMessage, lookupReactionMessage,
+            store is null ? null : (chat, topic) => store.ReceiveAll(bot, chat, topic));
     }
 
     internal async Task<JsonObject> SendStandingAsync(BotConfig bot, ReplySource source, long chat, int topic, string text, CancellationToken ct)

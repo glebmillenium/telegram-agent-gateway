@@ -109,7 +109,7 @@ public sealed class DeliveryReactionWorker(GatewayConfig config, GatewayStore st
     {
         if (store.ClaimDeliveryReaction() is not { } job) return false;
         var bot = config.Bots.FirstOrDefault(b => b.Id == job.Bot);
-        if (bot is null || !EventAccess.Allows(bot, job.Event))
+        if (bot is null || !EventAccess.Allows(store, bot, job.Event))
         {
             store.FinishDeliveryReaction(job, "revoked", "policy_changed");
             return true;

@@ -182,6 +182,8 @@ public static class GatewayApp
         builder.Services.AddSingleton<StandingDraftService>();
         builder.Services.AddSingleton<AgentChannel>();
         builder.Services.AddSingleton<DocumentUploads>();
+        builder.Services.AddSingleton<GroupMemberships>();
+        builder.Services.AddHostedService(services => services.GetRequiredService<GroupMemberships>());
         builder.Services.AddHostedService<TelegramPoller>();
         builder.Services.AddHostedService<RouteWorker>();
         builder.Services.AddHostedService<ReplyWorker>();

@@ -109,7 +109,7 @@ internal static class Program
                 await WaitFor(async () => !overview.IsVisible && await IsHealthy(), "closing WPF overview leaves the gateway running");
                 stop.PerformClick();
                 await WaitFor(async () => start.Enabled && icon.Visible && !await IsHealthy(), "Stop releases the port and leaves tray visible");
-                start.PerformClick();
+                await GroupChecks.Run(overview, config, start.PerformClick, stop.PerformClick, WaitFor);
                 await WaitFor(async () => stop.Enabled && await IsHealthy(), "Start reopens the port in the same process");
                 Item("Выход").PerformClick();
             }

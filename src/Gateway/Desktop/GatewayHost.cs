@@ -4,6 +4,9 @@ internal sealed class GatewayHost(TelegramGateway.GatewayConfig config) : IAsync
 {
     private WebApplication? app;
 
+    internal TelegramGateway.GroupMemberships? Memberships =>
+        Running ? app!.Services.GetRequiredService<TelegramGateway.GroupMemberships>() : null;
+
     internal bool Running =>
         app is { } current && !current.Lifetime.ApplicationStopping.IsCancellationRequested;
 
