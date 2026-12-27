@@ -77,6 +77,7 @@ public static class TelegramIngress
         if (!Regex.IsMatch(Name(bot), @"\A[a-z][a-z0-9_]{4,31}\z"))
             throw new InvalidDataException("Invalid Telegram username.");
         if (bot.Options["expected_bot_id"] is {} identity) _ = Number(identity, 1, MaxId);
+        if (bot.Options["min_message_id"] is {} minimum) _ = Number(minimum, 1, int.MaxValue);
         if (bot.Options["scopes"] is {} configuredScopes)
         {
             if (configuredScopes is not JsonArray scopes) throw new InvalidDataException("Telegram scopes must be an array.");
@@ -102,7 +103,7 @@ public static class TelegramIngress
     public static bool CanReply(BotConfig bot, JsonObject eventEnvelope)
     {
         var eventType = (string?)eventEnvelope["type"];
-        if (eventType is not ("telegram.message.created" or "telegram.message.edited" or
+        if (eventType is not ("telegram.message.created" or "telegram.message.edited" or "telegram.message.pinned" or
                 "telegram.message.reaction" or "telegram.message.reaction_count") ||
             eventEnvelope["data"] is not JsonObject data ||
             (string?)data["provenance"] is not (null or "human" or "telegram" or "gateway_bot"))
@@ -214,9 +215,25 @@ public static class TelegramIngress
                         topicUpdates.Add(new(observed.Chat, thread, observed.MessageId, title));
                     continue;
                 }
-                ev = kind is "message_reaction" or "message_reaction_count"
-                    ? ReadReaction(bot, payload, observed, kind, updateId, LookupReaction, isOwnReply)
-                    : ReadMessage(bot, payload, observed, kind, updateId, mention, isOwnReply, Lookup, receiveAll);
+                if (payload.ContainsKey("pinned_message"))
+                {
+                    if (kind != "message" || payload["pinned_message"] is not JsonObject pinned) continue;
+                    var pinnedId = Number(pinned["message_id"], 1, int.MaxValue);
+                    if (Number(pinned["chat"]?["id"], -MaxId, -1) != observed.Chat) continue;
+                    var original = Lookup(observed.Chat, pinnedId);
+                    var known = original.Found ? original : lookupReactionMessage?.Invoke(observed.Chat, pinnedId) ?? original;
+                    var thread = Topic(pinned["message_thread_id"]) ?? observed.Topic ?? known.Topic;
+                    if ((observed.Topic is not null && observed.Topic != thread) || (known.Found && known.Topic != thread)) continue;
+                    // InaccessibleMessage omits the thread. Do not guess General for an unknown forum target.
+                    if (thread is null && ((bool?)pinned["is_topic_message"] == true || (bool?)payload["is_topic_message"] == true ||
+                        (!known.Found && (bool?)payload["chat"]?["is_forum"] == true && (long?)pinned["date"] == 0))) continue;
+                    if (thread != observed.Topic) groups[^1] = observed = observed with { Topic = thread };
+                    ev = ReadPin(bot, payload, pinned, observed, updateId, pinnedId, original.Found, receiveAll);
+                }
+                else
+                    ev = kind is "message_reaction" or "message_reaction_count"
+                        ? ReadReaction(bot, payload, observed, kind, updateId, LookupReaction, isOwnReply)
+                        : ReadMessage(bot, payload, observed, kind, updateId, mention, isOwnReply, Lookup, receiveAll);
             }
             catch (Exception failure) when (failure is InvalidDataException or InvalidOperationException or
                 FormatException or RegexMatchTimeoutException)
@@ -229,7 +246,7 @@ public static class TelegramIngress
             if (ev is not null)
             {
                 events.Add(ev);
-                if (kind is "message" or "edited_message")
+                if ((kind is "message" or "edited_message") && (string?)ev["type"] != "telegram.message.pinned")
                 {
                     var data = ev["data"]!;
                     acceptedTopics[((long)data["chat_id"]!, (long)data["message_id"]!)] = (long?)data["topic_id"];
@@ -257,12 +274,7 @@ public static class TelegramIngress
             throw new InvalidDataException("Oversized Telegram message.");
         if (bot.Options["min_message_id"] is {} minimum && mid < Number(minimum, 1, int.MaxValue)) return null;
         _ = Number(message["date"], 1, long.MaxValue - 1);
-        var textKey = message.ContainsKey("text") ? "text" : "caption";
-        var text = message.ContainsKey(textKey) ? message[textKey]?.GetValue<string>() : "";
-        if (text is null || text.EnumerateRunes().Count() > 16384) throw new InvalidDataException("Invalid Telegram text.");
-        var end = 0;
-        foreach (var rune in text.EnumerateRunes().Take(4000)) end += rune.Utf16SequenceLength;
-        text = text[..end];
+        var text = MessageText(message);
         var parent = message["reply_to_message"];
         var reply = OptionalId(parent?["message_id"], 1, int.MaxValue);
         // Telegram may attach a forum's topic-creation message as the implicit reply parent.
@@ -296,6 +308,56 @@ public static class TelegramIngress
         return envelope;
     }
 
+    private static string MessageText(JsonObject message)
+    {
+        var textKey = message.ContainsKey("text") ? "text" : "caption";
+        var text = message.ContainsKey(textKey) ? message[textKey]?.GetValue<string>() : "";
+        if (text is null || text.EnumerateRunes().Count() > 16384) throw new InvalidDataException("Invalid Telegram text.");
+        var end = 0;
+        foreach (var rune in text.EnumerateRunes().Take(4000)) end += rune.Utf16SequenceLength;
+        return text[..end];
+    }
+
+    private static string ActorName(JsonNode? actor, long? id) =>
+        (string?)actor?["username"] is { Length: > 0 } username ? "@" + username :
+        (string?)actor?["title"] ?? (string?)actor?["first_name"] ?? id?.ToString(CultureInfo.InvariantCulture) ?? "Telegram";
+
+    private static JsonObject? ReadPin(BotConfig bot, JsonObject service, JsonObject pinned, GroupObservation observed,
+        long updateId, long pinnedId, bool originalRecipient, Func<long, long?, bool>? receiveAll)
+    {
+        var chat = observed.Chat;
+        var topic = observed.Topic;
+        if (!AllowsScope(bot, chat, topic)) return null;
+        var minimum = OptionalId(bot.Options["min_message_id"], 1, int.MaxValue) ?? 1;
+        if (observed.MessageId < minimum) return null;
+        // A quoted mention or the service message's implicit reply is not a new address.
+        var available = OptionalId(pinned["date"], 0, long.MaxValue - 1) > 0 && pinnedId >= minimum;
+        var author = available ? pinned["sender_chat"] ?? pinned["from"] : null;
+        var authorId = OptionalId(author?["id"], -MaxId, MaxId);
+        var own = (bool?)author?["is_bot"] == true && (bot.Options["expected_bot_id"] is { } expected
+            ? authorId == Number(expected, 1, MaxId)
+            : string.Equals((string?)author["username"], Name(bot), StringComparison.OrdinalIgnoreCase));
+        if (!originalRecipient && !own && receiveAll?.Invoke(chat, topic) != true) return null;
+
+        var actor = service["sender_chat"] ?? service["from"];
+        var sender = OptionalId(actor?["id"], -MaxId, MaxId);
+        var name = ActorName(actor, sender);
+        var quoted = available && (bool?)pinned["has_protected_content"] != true ? MessageText(pinned) : "";
+        var text = $"Закреплено сообщение №{pinnedId} · {name}" + (quoted.Length == 0 ? "" : "\n" + quoted);
+        var envelope = Envelope(bot, chat, topic, observed.MessageId, updateId, sender, text, null,
+            "telegram.message.pinned", "telegram");
+        var data = envelope["data"]!;
+        data["notification_only"] = true;
+        data["telegram_update_kind"] = "pinned_message";
+        data["telegram_pin_date"] = Number(service["date"], 1, long.MaxValue - 1);
+        data["sender_name"] = name;
+        if (service["sender_chat"] is not null) data["sender_chat_id"] = sender;
+        data["pinned_message_id"] = pinnedId;
+        if (authorId is not null) data["pinned_sender_id"] = authorId;
+        if (quoted.Length != 0) data[pinned.ContainsKey("text") ? "pinned_text" : "pinned_caption"] = quoted;
+        return envelope;
+    }
+
     private static JsonObject? ReadReaction(BotConfig bot, JsonObject reaction, GroupObservation observed, string kind, long updateId,
         Func<long, long, (bool Found, long? Topic)> lookup, Func<long, long?, long, bool> isOwnReply)
     {
@@ -312,9 +374,33 @@ public static class TelegramIngress
         var senderChat = OptionalId(reaction["actor_chat"]?["id"], -MaxId, -1);
         var sender = senderChat ?? OptionalId(reaction["user"]?["id"], 1, MaxId);
         var aggregate = kind == "message_reaction_count";
-        var envelope = Envelope(bot, chat, parent.Topic, mid, updateId, sender, "", null,
+        var name = ActorName(reaction["actor_chat"] ?? reaction["user"], sender);
+        string change, description;
+        if (aggregate)
+        {
+            if (reaction["reactions"] is not JsonArray counts) return null;
+            change = "count";
+            var totals = counts.Select(c => $"{ReactionLabel(c?["type"])} × {c?["total_count"]}");
+            description = $"Реакции на сообщение №{mid} · " + (counts.Count == 0 ? "нет реакций" : string.Join(", ", totals));
+        }
+        else
+        {
+            if (sender is null || reaction["old_reaction"] is not JsonArray before || reaction["new_reaction"] is not JsonArray after)
+                return null;
+            var oldSet = before.Select(ReactionLabel).ToHashSet();
+            var newSet = after.Select(ReactionLabel).ToHashSet();
+            if (oldSet.SetEquals(newSet)) return null;
+            change = oldSet.IsSubsetOf(newSet) ? "added" : newSet.IsSubsetOf(oldSet) ? "removed" : "changed";
+            var previous = oldSet.Count == 0 ? "—" : string.Join(", ", oldSet);
+            var current = newSet.Count == 0 ? "—" : string.Join(", ", newSet);
+            description = $"Реакция на сообщение №{mid} · {name} · {previous} → {current}";
+        }
+        var envelope = Envelope(bot, chat, parent.Topic, mid, updateId, sender, description, null,
             aggregate ? "telegram.message.reaction_count" : "telegram.message.reaction", "telegram");
         var data = envelope["data"]!;
+        data["notification_only"] = true;
+        data["reaction_change"] = change;
+        if (!aggregate) data["sender_name"] = name;
         data["telegram_update_kind"] = kind;
         if (date.HasValue) data["telegram_reaction_date"] = date;
         if (senderChat is not null) data["sender_chat_id"] = senderChat;
@@ -322,6 +408,14 @@ public static class TelegramIngress
             if (reaction[key] is JsonArray values) data[key] = values.DeepClone();
         return envelope;
     }
+
+    private static string ReactionLabel(JsonNode? reaction) => (string?)reaction?["type"] switch
+    {
+        "emoji" => (string)reaction["emoji"]!,
+        "custom_emoji" => $"custom_emoji:{reaction["custom_emoji_id"]}",
+        "paid" => "⭐",
+        _ => reaction?.ToJsonString() ?? "—"
+    };
 
     private static JsonObject Envelope(BotConfig bot, long chat, long? topic, long mid, long? revision,
         long? sender, string text, long? reply, string type, string provenance)

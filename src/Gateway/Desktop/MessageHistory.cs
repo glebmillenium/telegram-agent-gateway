@@ -61,13 +61,13 @@ internal static class MessageHistory
                         CAST(json_extract(e.body,'$.data.sender_id') AS TEXT),'') AS origin,
                     e.bot AS destination,e.chat,e.topic,e.mid AS message_id,
                     json_extract(e.body,'$.data.reply_to_message_id') AS reply_to_id,
-                    CASE json_extract(e.body,'$.type')
-                        WHEN 'telegram.message.reaction' THEN
+                    CASE WHEN json_extract(e.body,'$.data.notification_only')=1 THEN json_extract(e.body,'$.data.text')
+                        WHEN json_extract(e.body,'$.type')='telegram.message.reaction' THEN
                             'Было: '||COALESCE((SELECT group_concat(COALESCE(json_extract(value,'$.emoji'),json_extract(value,'$.type')), ', ')
                                 FROM json_each(e.body,'$.data.old_reaction')), '—')
                             ||' · Стало: '||COALESCE((SELECT group_concat(COALESCE(json_extract(value,'$.emoji'),json_extract(value,'$.type')), ', ')
                                 FROM json_each(e.body,'$.data.new_reaction')), '—')
-                        WHEN 'telegram.message.reaction_count' THEN
+                        WHEN json_extract(e.body,'$.type')='telegram.message.reaction_count' THEN
                             COALESCE((SELECT group_concat(COALESCE(json_extract(value,'$.type.emoji'),json_extract(value,'$.type.type'))
                                 ||' × '||json_extract(value,'$.total_count'), ', ') FROM json_each(e.body,'$.data.reactions')), '—')
                         ELSE COALESCE(json_extract(e.body,'$.data.text'),'') END AS body,

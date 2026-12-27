@@ -252,6 +252,7 @@ internal partial class BotOverview : Window
     static string KindBadge(string kind) => kind switch
     {
         "telegram.message.edited" => "[Правка] ",
+        "telegram.message.pinned" => "[Закрепление] ",
         "telegram.message.reaction" => "[Реакция] ",
         "telegram.message.reaction_count" => "[Реакции] ",
         _ => ""

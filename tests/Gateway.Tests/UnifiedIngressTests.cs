@@ -92,6 +92,49 @@ public sealed class UnifiedIngressTests
     }
 
     [Fact]
+    public void PinTargetsAuthorOrExactSubscriptionWithoutMatchingQuotedMentionsOrForumRoot()
+    {
+        var bot = Bot();
+        bot.Options["expected_bot_id"] = 555L;
+        var service = Message("");
+        service.Remove("text");
+        service.Remove("message_thread_id");
+        service["reply_to_message"] = JsonNode.Parse("""
+            {"message_id":7,"from":{"is_bot":true,"username":"fixture_bot"},"forum_topic_created":{"name":"Test"}}
+            """);
+        var pinned = Message("@fixture_bot quoted");
+        pinned["message_id"] = 10L;
+        service["pinned_message"] = pinned;
+        TelegramBatch Read(bool all = false) => TelegramIngress.Normalize(bot,
+            new JsonArray(Update(8, "message", service.DeepClone().AsObject())), 0, (_, _, _) => true,
+            receiveAll: (chat, topic) => all && chat == -123 && topic == 7);
+
+        Assert.Empty(Read().Events);
+        var pin = Assert.Single(Read(all:true).Events);
+        Assert.Equal("telegram.message.pinned", (string?)pin["type"]);
+        Assert.Null(pin["data"]!["reply_to_message_id"]);
+        Assert.Equal("@fixture_bot quoted", (string?)pin["data"]!["pinned_text"]);
+        pinned["from"] = JsonNode.Parse("""{"id":555,"is_bot":true,"username":"fixture_bot"}""");
+        Assert.Single(Read().Events);
+        Assert.Single(Read(all:true).Events);
+        pinned["from"]!["id"] = 556L;
+        Assert.Empty(Read().Events);
+        pinned["has_protected_content"] = true;
+        Assert.Null(Assert.Single(Read(all:true).Events)["data"]!["pinned_text"]);
+        pinned.Remove("has_protected_content");
+        pinned["date"] = 0L;
+        var hidden = Assert.Single(Read(all:true).Events);
+        Assert.Null(hidden["data"]!["pinned_text"]);
+        Assert.Null(hidden["data"]!["pinned_sender_id"]);
+        pinned["message_thread_id"] = 8L;
+        service["message_thread_id"] = 7L;
+        Assert.Empty(Read(all:true).Events);
+        pinned["message_thread_id"] = 7L;
+        pinned["chat"]!["id"] = -124L;
+        Assert.Empty(Read(all:true).Events);
+    }
+
+    [Fact]
     public void EditsWithoutAMentionAndReactionsReachPriorRecipientInSameTopic()
     {
         var bot = Bot();

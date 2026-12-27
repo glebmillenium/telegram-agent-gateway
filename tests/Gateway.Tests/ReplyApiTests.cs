@@ -20,6 +20,8 @@ public sealed class ReplyApiTests
     private sealed class TelegramFixture : HttpMessageHandler
     {
         public readonly ConcurrentQueue<JsonObject> Sends = new();
+        public readonly ConcurrentQueue<long> Marks = new();
+        public JsonArray? Batch { get; set; }
         public bool LoseReceipt { get; set; }
         public string? Media { get; set; }
         public string FilePath { get; set; } = "files/fixture.bin";
@@ -43,6 +45,14 @@ public sealed class ReplyApiTests
                 case "getFile":
                     Assert.Equal("file-fixture", (string?)data!["file_id"]);
                     result = new { file_path = FilePath, file_size = FileBytes.Length };
+                    break;
+                case "setMessageReaction":
+                    Marks.Enqueue((long)data!["message_id"]!);
+                    result = true;
+                    break;
+                case "getUpdates" when Batch is not null:
+                    Assert.Contains("message_reaction_count", data!["allowed_updates"]!.ToString());
+                    result = (long)data!["offset"]! < 21 ? Batch : new JsonArray();
                     break;
                 case "getUpdates" when Media is not null:
                     var message = JsonNode.Parse("""{"message_id":81,"date":1700000000,"chat":{"id":-12345,"type":"supergroup"},"from":{"id":41,"is_bot":false},"message_thread_id":17,"caption":"@fixture_bot media"}""")!.AsObject();
@@ -79,10 +89,14 @@ public sealed class ReplyApiTests
         public readonly TelegramFixture Telegram = new();
         public GatewayConfig Config { get; }
         public WebApplication? App;
-        private sealed class AcceptWebhook : HttpMessageHandler
+        public readonly ConcurrentQueue<JsonObject> Delivered = new();
+        private sealed class AcceptWebhook(ConcurrentQueue<JsonObject> delivered) : HttpMessageHandler
         {
-            protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct) =>
-                Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK));
+            protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+            {
+                delivered.Enqueue((await request.Content!.ReadFromJsonAsync<JsonObject>(ct))!);
+                return new HttpResponseMessage(HttpStatusCode.OK);
+            }
         }
         public HttpClient Client { get; } = new(new HttpClientHandler { UseProxy=false, AllowAutoRedirect=false });
         public Instance(bool standing = false, bool webhook = false, bool directReply = false, bool agent = false)
@@ -122,7 +136,7 @@ public sealed class ReplyApiTests
             {
                 services.AddSingleton(_ => new HttpClient(Telegram, disposeHandler:false));
                 if (Config.Bots[0].Routes.Count != 0)
-                    services.AddKeyedSingleton<HttpClient>("webhook", (_, _) => new HttpClient(new AcceptWebhook()));
+                    services.AddKeyedSingleton<HttpClient>("webhook", (_, _) => new HttpClient(new AcceptWebhook(Delivered)));
             });
             await App.StartAsync();
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
@@ -301,6 +315,66 @@ public sealed class ReplyApiTests
         var updatedInbox = (await instance.PostAsync("/mcp", Rpc("get_agent_inbox", new { })))["result"]!["structuredContent"]!["items"]!.AsArray();
         Assert.Equal(4L, (long)updatedInbox.First()!["event"]!["data"]!["chain_depth"]!);
         Assert.Equal(4, instance.Telegram.Sends.Count);
+    }
+
+    [Fact]
+    public async Task PollDeliversPinAndReactionChangesAsReadableNotificationsWithoutReplies()
+    {
+        await using var instance = new Instance(webhook:true);
+        instance.Telegram.Batch = JsonNode.Parse("""
+            [
+              {"update_id":15,"message":{"message_id":81,"date":1700000000,"chat":{"id":-12345,"type":"supergroup"},
+                "message_thread_id":17,"from":{"id":41,"is_bot":false},"caption":"@fixture_bot image"}},
+              {"update_id":16,"message":{"message_id":82,"date":1700000001,"chat":{"id":-12345,"type":"supergroup"},
+                "from":{"id":42,"username":"alex"},"pinned_message":{"message_id":81,"date":1700000000,
+                "chat":{"id":-12345,"type":"supergroup"},"from":{"id":41},"caption":"@fixture_bot image"}}},
+              {"update_id":17,"message_reaction":{"message_id":81,"date":1700000002,"chat":{"id":-12345,"type":"supergroup"},
+                "user":{"id":42,"username":"alex"},"old_reaction":[],"new_reaction":[{"type":"emoji","emoji":"👀"}]}},
+              {"update_id":18,"message_reaction":{"message_id":81,"date":1700000003,"chat":{"id":-12345,"type":"supergroup"},
+                "user":{"id":42},"old_reaction":[{"type":"emoji","emoji":"👀"}],"new_reaction":[{"type":"custom_emoji","custom_emoji_id":"123"}]}},
+              {"update_id":19,"message_reaction":{"message_id":81,"date":1700000004,"chat":{"id":-12345,"type":"supergroup"},
+                "actor_chat":{"id":-88,"title":"Channel"},"old_reaction":[{"type":"custom_emoji","custom_emoji_id":"123"}],"new_reaction":[]}},
+              {"update_id":20,"message_reaction_count":{"message_id":81,"date":1700000005,"chat":{"id":-12345,"type":"supergroup"},
+                "reactions":[{"type":{"type":"emoji","emoji":"👍"},"total_count":3}]}}
+            ]
+            """)!.AsArray();
+        await instance.StartAsync();
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+        while (instance.Delivered.Count < 6) await Task.Delay(20, limit.Token);
+        var events = instance.Delivered.ToDictionary(e => (string?)e["data"]!["reaction_change"] ?? (string)e["type"]!);
+        var pin = events["telegram.message.pinned"]["data"]!;
+        Assert.Equal(82L, (long?)pin["message_id"]);
+        Assert.Equal(81L, (long?)pin["pinned_message_id"]);
+        Assert.Equal(41L, (long?)pin["pinned_sender_id"]);
+        Assert.Equal(42L, (long?)pin["sender_id"]);
+        Assert.Equal("@fixture_bot image", (string?)pin["pinned_caption"]);
+        Assert.Contains("@alex", (string?)pin["text"]);
+        Assert.Equal("telegram.message.reaction", (string?)events["added"]["type"]);
+        Assert.Contains("👀", (string?)events["added"]["data"]!["text"]);
+        Assert.Contains("custom_emoji:123", (string?)events["changed"]["data"]!["text"]);
+        Assert.Equal(-88L, (long?)events["removed"]["data"]!["sender_chat_id"]);
+        Assert.Equal("telegram.message.reaction_count", (string?)events["count"]["type"]);
+        Assert.Null(events["count"]["data"]!["sender_id"]);
+        Assert.Contains("👍 × 3", (string?)events["count"]["data"]!["text"]);
+
+        var journal = Path.Combine(instance.Config.StateDirectory, "gateway-dotnet.sqlite");
+        var rows = GatewayTray.MessageHistory.Read(journal, "fixture", "in", false, 0, TestTimeout);
+        foreach (var ev in events.Values.Where(e => (string?)e["type"] != "telegram.message.created"))
+        {
+            var id = (string)ev["eventId"]!;
+            var data = ev["data"]!;
+            Assert.True((bool?)data["notification_only"]);
+            Assert.Equal(17L, (long?)data["topic_id"]);
+            Assert.Null(data["reply_to_message_id"]);
+            Assert.Equal((string?)data["text"], rows.Single(r => r.EventId == id).Text);
+            var read = await instance.PostAsync("/mcp", Rpc("get_routed_event", new { event_id=id }));
+            Assert.Equal((string?)data["text"], (string?)read["result"]!["structuredContent"]!["data"]!["text"]);
+            var reply = await instance.PostAsync("/mcp", Rpc("reply_to_routed_event", new { event_id=id, text="automatic" }));
+            Assert.Equal("notification_only", (string?)reply["result"]!["structuredContent"]!["status"]);
+        }
+        Assert.Empty(instance.Telegram.Sends);
+        while (instance.Telegram.Marks.IsEmpty) await Task.Delay(20, limit.Token);
+        Assert.Equal(81L, Assert.Single(instance.Telegram.Marks));
     }
 
     [Fact]

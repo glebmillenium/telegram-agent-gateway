@@ -346,10 +346,13 @@ public sealed partial class GatewayStore : IDisposable
         {
             using var cmd = Command("""
                 SELECT topic, 0 AS priority FROM events WHERE bot=$p0 AND chat=$p1 AND mid=$p2
+                    AND json_extract(body,'$.type') IN ('telegram.message.created','telegram.message.edited')
                 UNION ALL SELECT e.topic, 1 FROM replies r JOIN events e ON r.event=e.id
                 WHERE e.bot=$p0 AND e.chat=$p1 AND r.sent_mid=$p2 AND r.state='sent'
                 UNION ALL SELECT NULLIF(NULLIF(topic,0),-1), 2 FROM verified_outbound
                 WHERE bot=$p0 AND chat=$p1 AND mid=$p2
+                UNION ALL SELECT topic, 3 FROM document_sends
+                WHERE bot=$p0 AND chat=$p1 AND sent_mid=$p2 AND state='sent'
                 ORDER BY priority LIMIT 1
                 """, botId, chat, mid);
             using var row = cmd.ExecuteReader();

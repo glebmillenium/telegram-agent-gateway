@@ -88,7 +88,8 @@ public sealed class RouteWorker(GatewayConfig config, GatewayStore store, IEnume
             state = "unknown";
             error = ct.IsCancellationRequested ? "interrupted" : "transport_unconfirmed";
         }
-        store.FinishDelivery(job.EventId, route.Id, state, result?.Receipt, error, delay, result?.ReplyText);
+        var notification = (bool?)job.Event.Envelope["data"]?["notification_only"] == true;
+        store.FinishDelivery(job.EventId, route.Id, state, result?.Receipt, error, delay, notification ? null : result?.ReplyText);
         logger.LogInformation("Bot {Bot} route {Route} attempt {Attempt} is {State}", bot.Id, route.Id, job.Attempt, state);
         return true;
     }
@@ -116,6 +117,8 @@ public sealed class ReplyService(GatewayConfig config, GatewayStore store, Teleg
             throw new ApiError("invalid_text");
         if (replyId != null && !Regex.IsMatch(replyId, @"\A[A-Za-z0-9_.:-]{1,128}\z"))
             throw new ApiError("invalid_reply_id");
+        if ((bool?)ev.Envelope["data"]?["notification_only"] == true)
+            return new JsonObject { ["eventId"] = id, ["status"] = "notification_only" };
         var key = fromAgent ? "agent_result" : source.VerifiedSlackRoute != null ? "verified_slack_reply" : replyId ?? Hash.Of(text);
         var verifiedRoute = (agent && fromAgent) || source.DirectReply ? null : source.VerifiedSlackRoute;
         var added = store.ReserveReply(id, source.Id, key, text, verifiedRoute, singleReply: source.DirectReply);

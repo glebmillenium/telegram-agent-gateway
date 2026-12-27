@@ -68,13 +68,15 @@ internal static class GroupChecks
             });
         }
         using var http = new HttpClient();
-        async Task<bool> Seen(int next, int events)
+        async Task<bool> Seen(int next, int events, int? bravoNext = null)
         {
             try
             {
                 var health = JsonNode.Parse(await http.GetStringAsync(config.ApiBase + "/health"))!;
-                return (int)health["events"]! == events && health["offsets"]!.AsArray()
-                    .Any(x => (string?)x?["bot"] == "alpha" && (int)x["next_offset"]! == next);
+                var offsets = health["offsets"]!.AsArray();
+                return (int)health["events"]! == events &&
+                    offsets.Any(x => (string?)x?["bot"] == "alpha" && (int)x["next_offset"]! == next) &&
+                    (bravoNext == null || offsets.Any(x => (string?)x?["bot"] == "bravo" && (int)x["next_offset"]! == bravoNext));
             }
             catch (HttpRequestException) { return false; }
         }
@@ -143,5 +145,24 @@ internal static class GroupChecks
         Topic().IsSelected = true;
         await wait(() => Task.FromResult(Topic().Header.ToString()!.Contains("закрыта") && Flag(0).IsChecked == true),
             "closed topic and subscription survive restart");
+
+        other.Enqueue([Message(2, 32, "@bravo_bot original")]);
+        await wait(() => Seen(15, 7, 3), "original known only to bravo");
+        var group = new { id = -10, type = "supergroup", is_forum = true };
+        var pin = new { message_id = 34, date = 1711111113, chat = group, from = new { id = 42, username = "alex" },
+            pinned_message = new { message_id = 33, date = 1711111112, chat = group, message_thread_id = 7,
+                text = "quoted @bravo_bot" } };
+        var reaction = new { message_id = 32, date = 1711111114, chat = group, user = new { id = 42 },
+            old_reaction = Array.Empty<object>(), new_reaction = new[] { new { type = "emoji", emoji = "👍" } } };
+        pending.Enqueue([new { update_id = 15, message = pin }, new { update_id = 16, message_reaction = reaction }]);
+        other.Enqueue([new { update_id = 3, message = pin }, new { update_id = 4, message_reaction = reaction }]);
+        await wait(() => Seen(17, 10, 5), "one pin for the subscriber, one reaction each for subscriber and recipient");
+        tabs.SelectedItem = overview.FindName("JournalTab");
+        var history = (DataGrid)overview.FindName("HistoryGrid")!;
+        await wait(() => Task.FromResult(history.Items.Count == 10), "journal shows both notifications");
+        var previews = history.Items.Cast<object>().Select(row => (string)row.GetType().GetProperty("Preview")!.GetValue(row)!).ToArray();
+        if (previews.Count(p => p.Contains("[Закрепление]") && p.Contains("quoted @bravo_bot")) != 1 ||
+            previews.Count(p => p.Contains("[Реакция]") && p.Contains("👍")) != 2)
+            throw new Exception("Missing pin or reaction preview in the journal");
     }
 }

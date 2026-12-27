@@ -42,7 +42,7 @@ public sealed partial class GatewayStore
         var chat = (long)change["chat_id"]!;
         var topic = (long?)change["topic_id"];
         var mid = (long)change["message_id"]!;
-        if (!TelegramIngress.AllowsScope(observer, chat, topic)) return true;
+        if (Absent(observer, chat) || !TelegramIngress.AllowsScope(observer, chat, topic)) return true;
 
         var isAggregate = type == "telegram.message.reaction_count";
         var actor = (long?)change["sender_id"];
@@ -62,8 +62,9 @@ public sealed partial class GatewayStore
             CanonicalReactionSet(change["reactions"]));
         var fingerprint = Hash.Of(canonical.ToJsonString())[..32];
 
-        foreach (var target in config.Bots.Where(b => participants.Contains(b.Id) &&
-                     TelegramIngress.AllowsScope(b, chat, topic)))
+        foreach (var target in config.Bots.Where(b => (participants.Contains(b.Id) || ReceiveAll(b, chat, topic)) &&
+                     TelegramIngress.AllowsScope(b, chat, topic) &&
+                     (b.Options["min_message_id"] is not { } min || mid >= TelegramIngress.Number(min, 1, int.MaxValue))))
         {
             var relayed = envelope.DeepClone().AsObject();
             var id = TelegramIngress.ReactionEventId(target, chat, topic, mid, fingerprint);
