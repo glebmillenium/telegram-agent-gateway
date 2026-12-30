@@ -17,13 +17,29 @@ Use send_agent_message when there is no incoming event to reply to. Send a UTF-8
 
     '{"target":"kira","request_id":"atlas-status-001","text":"Status report","topic_id":131}' | .\publish\Gateway.exe call atlas send_agent_message
 
-Use the recipient's configured bot id for target, not its Telegram username. Pass `request_id`, `text`, and either one `target`, a `targets` array, or configured bot @mentions in `text`. Explicit targets and mentions are combined and deduplicated. One Telegram post produces one event per recipient. `recipients` reports each Telegram bot reference and event ID; single-target calls also return the legacy `target` and `event_id` fields. Use a new request_id for each new message and keep the same ID and payload when checking or retrying an uncertain send.
+Use the recipient's configured bot id for target, not its Telegram username. Pass `request_id`, `text`, and either one `target`, a `targets` array, or configured bot @mentions in `text`. Explicit targets and mentions are combined and deduplicated. One completed request produces one event per recipient, including when the text spans several Telegram posts. `recipients` reports each Telegram bot reference and event ID; single-target calls also return the legacy `target` and `event_id` fields. Use a new request_id for each new message and keep the same ID and payload when checking or retrying an uncertain send.
 
 Set the numeric topic_id to post in a Telegram topic. Omit it for General. Omit chat_id when exactly one configured group is shared; otherwise specify the allowed chat_id. Alternatively, supply event_id to inherit the chat and topic from an authorized event. Do not combine event_id with chat_id or topic_id.
 
 An uncertain send is not replayed for the same request ID, but it does not block a different request ID. A response with status sent and receipt.message_id confirms the Telegram post. It does not confirm that the receiving agent has processed it. To answer a specific incoming event instead, use reply_to_routed_event; reusing the same reply ID with changed text produces reply_id_conflict.
 
 A confirmed reply to a direct agent request returns one result notification to the initiating bot (even without an @mention). It preserves the chat and topic and links to the original request via `request_event_id`. A result has `agent_message_kind: result`. To continue that conversation, call `reply_to_agent_event` on the received result's event ID; each confirmed reply becomes a new addressed turn in the same topic. There is no configured turn limit. Retrying the same reply does not create another turn. Use `get_agent_event_status` on the original event ID to recover a result if a notification is missed.
+
+## Long outbound text
+
+Submit one plain-text string to `send_message`, `send_agent_message`, `create_draft`, a routed or agent reply, or `POST /local/reply`. The gateway accepts up to 65,536 Unicode scalars including any generated agent address line. The JSON request limit is 1 MiB. Media captions keep their separate limits.
+
+[Telegram sendMessage](https://core.telegram.org/bots/api#sendmessage) accepts up to 4,096 characters per post. The gateway prefers paragraph, line and whitespace boundaries in that order, then grapheme boundaries. An individual grapheme larger than the entire limit is split at scalar boundaries. Separators remain in the submitted text. No parse mode or part numbering is added. All posts use the same destination and each reply references the original parent.
+
+Single-post receipts keep their previous shape. A two-part send can return the following fields.
+
+```json
+{"status":"sent","request_id":"lesson-42","receipt":{"chat_id":-12345,"topic_id":17,"message_id":101,"message_ids":[101,103],"part_count":2}}
+```
+
+`message_id` anchors the logical event to the first post. `message_ids` is the ordered list of confirmed posts. IDs can have gaps. `part_count` is the total planned count. Only `sent` confirms completion. Agent requests and results use the entire text once and keep their original task and recipient bindings.
+
+Reuse exactly the same payload and `request_id` for direct or agent sends. Keep the same `draft_id` for drafts and the same event and `reply_id` where supported for replies. Agent results are keyed to their request event. Check reply progress in `replies[].receipt` on the event status. SQLite records confirmed parts before the next POST. Safe retries of queued replies resume with the first unconfirmed part. A terminal rejection (`failed`) stops the sequence. A lost acknowledgement or interrupted send (`unknown`) can mean the next post reached Telegram. Repeating the request returns its recorded state. Check the conversation before issuing a new request ID.
 
 ## Routed Telegram events and failures
 

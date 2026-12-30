@@ -252,7 +252,7 @@ public sealed partial class TelegramTransport(HttpClient http, GatewayStore? sto
     internal async Task<JsonObject> SendStandingAsync(BotConfig bot, ReplySource source, long chat, int topic, string text, CancellationToken ct)
     {
         if (source.StandingChat != chat || source.StandingTopic != topic ||
-            string.IsNullOrWhiteSpace(text) || text.Contains('\0') || text.EnumerateRunes().Count() > 4000)
+            string.IsNullOrWhiteSpace(text) || text.Contains('\0') || text.EnumerateRunes().Count() > TelegramText.PartLimit)
             throw new TelegramRejectedException("Standing scope is not authorized.");
         var endpoint = await VerifiedEndpointAsync(bot, ct);
         var request = new JsonObject
@@ -277,7 +277,7 @@ public sealed partial class TelegramTransport(HttpClient http, GatewayStore? sto
     public async Task<JsonObject> SendReplyAsync(BotConfig bot, JsonObject ev, string text, CancellationToken ct, bool strictParentReceipt = false)
     {
         if (!TelegramIngress.CanReply(bot, ev)) throw new TelegramRejectedException("Telegram origin no longer authorized.");
-        if (text.Length == 0 || text.Contains('\0') || text.EnumerateRunes().Count() > 4000)
+        if (text.Length == 0 || text.Contains('\0') || text.EnumerateRunes().Count() > TelegramText.PartLimit)
             throw new TelegramRejectedException("Invalid reply text.");
         var data = (JsonObject)ev["data"]!;
         var chatId = TelegramIngress.Number(data["chat_id"], -TelegramIngress.MaxId, -1);

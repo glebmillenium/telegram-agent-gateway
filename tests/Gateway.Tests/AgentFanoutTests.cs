@@ -87,6 +87,35 @@ public sealed class AgentFanoutTests
     }
 
     [Fact]
+    public async Task MultipartAgentExchangeKeepsOneRequestAndOneResult()
+    {
+        await using var fixture = new Fixture();
+        await fixture.StartAsync();
+        fixture.Transport.EchoSecond = true;
+        var text = new string('а',5400) + " @alpha_bot";
+        var call = new { target="alpha", topic_id=Topic, request_id="long", text };
+        var request = Data(await fixture.Call("sender","send_agent_message",call));
+        Assert.Equal(new long[] { 101,102 },request["receipt"]!["message_ids"]!.AsArray().Select(m => (long)m!));
+        Assert.Equal("Для @alpha_bot:\n" + text,string.Concat(fixture.Transport.Sends.Select(s => (string)s["text"]!)));
+        await fixture.Call("sender","send_agent_message",call);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        while (fixture.AlphaOffset < 12) await Task.Delay(20, timeout.Token);
+        var incoming = Assert.Single(Data(await fixture.Call("alpha","get_agent_inbox",new { }))["items"]!.AsArray())!["event"]!;
+        Assert.Equal(text,(string?)incoming["data"]!["text"]);
+        var answer = new { event_id=(string)incoming["eventId"]!, text=new string('б',8300) };
+        var reply = Data(await fixture.Call("alpha","reply_to_agent_event",answer));
+        Assert.Equal(new long[] { 103,104,105 },reply["receipt"]!["message_ids"]!.AsArray().Select(m => (long)m!));
+        await fixture.Call("alpha","reply_to_agent_event",answer);
+        Assert.Equal(5,fixture.Transport.Sends.Count);
+        Assert.All(fixture.Transport.Sends.Skip(2), p => Assert.Equal(101L,(long?)p["reply_parameters"]!["message_id"]));
+        var result = Assert.Single(Data(await fixture.Call("sender","get_agent_inbox",new { }))["items"]!.AsArray())!["event"]!["data"]!;
+        Assert.Equal(answer.text,(string?)result["text"]);
+        Assert.Equal(answer.event_id,(string?)result["request_event_id"]);
+        Assert.Equal(2,(int?)result["chain_depth"]);
+        Assert.Equal(Topic,(int?)result["topic_id"]);
+    }
+
+    [Fact]
     public async Task InboxReturnsLatestTwoThousandAddressedEventsAndSupportsSmallerLimit()
     {
         await using var fixture = new Fixture();
@@ -146,6 +175,8 @@ public sealed class AgentFanoutTests
             await app.StartAsync();
         }
 
+        public long AlphaOffset => app!.Services.GetRequiredService<GatewayStore>().GetOffset("alpha");
+
         public void SeedInbox(int count)
         {
             var bot = app!.Services.GetRequiredService<GatewayConfig>().Bots.Single(x => x.Id == "sender");
@@ -191,6 +222,8 @@ public sealed class AgentFanoutTests
     {
         internal readonly ConcurrentQueue<JsonObject> Sends = new();
         internal readonly Dictionary<int, string> Usernames = new();
+        internal bool EchoSecond;
+        private readonly TaskCompletionSource echo = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private int lastId = 100;
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
@@ -198,7 +231,19 @@ public sealed class AgentFanoutTests
             var bot = int.Parse(uri.Segments[1].Substring(3,3), System.Globalization.CultureInfo.InvariantCulture);
             var body = await request.Content!.ReadFromJsonAsync<JsonObject>(ct);
             if (uri.Segments.Last() == "sendMessage")
+            {
                 Sends.Enqueue(body!);
+                if (EchoSecond && Sends.Count == 2) await echo.Task.WaitAsync(TimeSpan.FromSeconds(5),ct);
+            }
+            if (uri.Segments.Last() == "getUpdates" && bot == 552 && EchoSecond && Sends.Count == 2 &&
+                (long)body!["offset"]! < 12)
+            {
+                var update = new { update_id=11, message=new { message_id=102, message_thread_id=Topic,
+                    chat=new { id=Group,type="supergroup" }, from=new { id=551,is_bot=true,username="sender_bot" },
+                    date=1700000000, text=(string)Sends.Last()["text"]! } };
+                echo.SetResult();
+                return new(HttpStatusCode.OK) { Content=JsonContent.Create(new { ok=true,result=new[]{update} }) };
+            }
             object result = uri.Segments.Last() switch
             {
                 "getMe" => new { id=bot, is_bot=true, username=Usernames[bot] },

@@ -35,7 +35,7 @@ try {
     if ($isReply) {
         $value = $options['--text']
         $codePoints = $value.Length - [regex]::Matches($value, '[\uD800-\uDBFF][\uDC00-\uDFFF]').Count
-        if ($codePoints -lt 1 -or $codePoints -gt 4000 -or $value.Contains([char]0)) { throw 'text' }
+        if ($codePoints -lt 1 -or $codePoints -gt 65536 -or $value.Contains([char]0)) { throw 'text' }
         $arguments.text = $value
     }
 } catch {
@@ -72,7 +72,7 @@ try {
     $handler.UseProxy = $false
     $handler.AllowAutoRedirect = $false
     $client = [Net.Http.HttpClient]::new($handler)
-    $client.Timeout = [TimeSpan]::FromSeconds(40)
+    $client.Timeout = if ($isReply) { [TimeSpan]::FromMinutes(4) } else { [TimeSpan]::FromSeconds(40) }
     $client.MaxResponseContentBufferSize = 1MB
     $httpRequest = [Net.Http.HttpRequestMessage]::new([Net.Http.HttpMethod]::Post, "http://127.0.0.1:$port/mcp")
     $httpRequest.Headers.Authorization = [Net.Http.Headers.AuthenticationHeaderValue]::new('Bearer', $auth.bearer)

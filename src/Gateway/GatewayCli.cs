@@ -22,11 +22,12 @@ internal static class GatewayCli
         try
         {
             Console.InputEncoding = Console.OutputEncoding = new UTF8Encoding(false);
-            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(operation is "send_document" or "reply_visual" ? 240 : 45));
+            var textSend = operation is "send_message" or "send_agent_message" or "reply_to_routed_event" or "reply_to_agent_event";
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(textSend || operation is "send_document" or "reply_visual" ? 240 : 45));
             JsonObject fields = new();
             if (operation is not ("ping" or "get_agent_inbox"))
             {
-                char[] input = new char[32769];
+                char[] input = new char[textSend ? TelegramText.MaxJsonBytes + 1 : 32769];
                 var read = await Console.In.ReadBlockAsync(input.AsMemory(), timeout.Token);
                 if (read == input.Length || JsonNode.Parse(new string(input,0,read)) is not JsonObject requested)
                     return 2;

@@ -29,7 +29,7 @@ public sealed class CodexAdapter(ICodexRunner runner) : IRouteAdapter
 
     internal static void ValidateAnswer(string answer)
     {
-        if (string.IsNullOrWhiteSpace(answer) || answer.EnumerateRunes().Count() > 4000 || answer.Contains('\0'))
+        if (!TelegramText.Valid(answer))
             throw new RouteDeliveryException("unknown", "codex_invalid_reply");
     }
 }

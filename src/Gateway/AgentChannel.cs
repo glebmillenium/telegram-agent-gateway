@@ -91,7 +91,7 @@ internal sealed class AgentChannel(GatewayConfig config, GatewayStore store, Sta
             throw new ApiError("invalid_arguments");
         var text=String(args,"text");
         var requestId=String(args,"request_id");
-        if (string.IsNullOrWhiteSpace(text) || text.Contains('\0') || text.EnumerateRunes().Count()>3900 ||
+        if (!TelegramText.Valid(text) ||
             string.IsNullOrWhiteSpace(requestId) || requestId.Contains('\0') || requestId.Length>200)
             throw new ApiError("invalid_arguments");
         var targets = Recipients(bot, args, text);
@@ -138,6 +138,7 @@ internal sealed class AgentChannel(GatewayConfig config, GatewayStore store, Sta
         var agentSource = new ReplySource("agent_channel",source.TokenEnv,StandingChat:chat,StandingTopic:topic ?? 0);
         var write = await standing.CallAsync(bot,agentSource,"send_message",
             new JsonObject {["text"]=telegramText,["request_id"]=idempotency},ct);
+        write["request_id"] = requestId;
         if ((string?)write["status"]!="sent" || write["receipt"] is not JsonObject receipt)
             return write;
         var mid=TelegramIngress.Number(receipt["message_id"],1,int.MaxValue);
@@ -164,7 +165,7 @@ internal sealed class AgentChannel(GatewayConfig config, GatewayStore store, Sta
         store.AcceptAgentFanout(fanout);
         var result = new JsonObject
         {
-            ["status"]="sent",["receipt"]=receipt.DeepClone(),["recipients"]=recipients
+            ["status"]="sent",["request_id"]=requestId,["receipt"]=receipt.DeepClone(),["recipients"]=recipients
         };
         if (targets.Length == 1)
         {

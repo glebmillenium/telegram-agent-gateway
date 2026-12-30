@@ -60,6 +60,15 @@ public sealed partial class GatewayStore
         });
     }
 
+    internal void SaveStandingPart(BotConfig bot, StandingDraft draft, JsonObject receipt) => Write(() =>
+    {
+        if (Execute("UPDATE standing_drafts SET receipt=$p1 WHERE id=$p0 AND state='sending'",
+                draft.Id, receipt.ToJsonString()) != 1)
+            throw new InvalidOperationException("Draft is not claimed.");
+        RecordTextPart(bot, draft.Chat, draft.Topic, receipt);
+        return true;
+    });
+
     internal void FinishStanding(BotConfig bot, ReplySource source, StandingDraft draft, string state, JsonObject? receipt) => Write(() =>
     {
         var count = Execute("UPDATE standing_drafts SET state=$p1,receipt=$p2 WHERE id=$p0 AND state='sending'",
@@ -68,7 +77,7 @@ public sealed partial class GatewayStore
         if (state=="sent" && receipt is not null)
         {
             var message = TelegramIngress.Number(receipt["message_id"],1,int.MaxValue);
-            Execute("INSERT OR IGNORE INTO verified_outbound VALUES($p0,$p1,$p2,$p3)",bot.Id,draft.Chat,draft.Topic,message);
+            RecordTextPart(bot, draft.Chat, draft.Topic, receipt);
             // send_agent_message creates its own request events for the named recipients.
             RouteOutboundMessage(bot, draft.Chat, draft.Topic == 0 ? null : draft.Topic, message, null, draft.Text,
                 observersOnly: source.Id == "agent_channel");
@@ -87,7 +96,7 @@ internal sealed class StandingDraftService(GatewayStore store, TelegramTransport
                 args["request_id"] is not JsonValue key || !key.TryGetValue<string>(out var requestId) ||
                 string.IsNullOrWhiteSpace(requestId) || requestId.Length > 256 || requestId.Contains('\0') ||
                 args["text"] is not JsonValue value || !value.TryGetValue<string>(out var message) ||
-                string.IsNullOrWhiteSpace(message) || message.Contains('\0') || message.EnumerateRunes().Count() > 4000)
+                !TelegramText.Valid(message))
                 throw new ApiError("invalid_arguments");
             var entry = store.CreateStanding(bot,source,message,requestId,direct:true);
             var result = await SendAsync(bot,source,entry.Id,true,ct);
@@ -106,7 +115,7 @@ internal sealed class StandingDraftService(GatewayStore store, TelegramTransport
                 throw new ApiError("standing_scope_denied",403);
             var text = (string?)args["text"];
             var task = (string?)args["task_id"] ?? "";
-            if (string.IsNullOrWhiteSpace(text) || text.Contains('\0') || text.EnumerateRunes().Count()>4000 ||
+            if (!TelegramText.Valid(text) ||
                 task.Length>256 || task.Contains('\0'))
                 throw new ApiError("invalid_draft");
             return View(store.CreateStanding(bot,source,text,task));
@@ -121,30 +130,36 @@ internal sealed class StandingDraftService(GatewayStore store, TelegramTransport
     {
         if (send && store.ClaimStanding(bot,source,id) is { } draft)
         {
-            JsonObject? receipt = null;
-            var state = "unknown";
-            for (var attempt = 1; attempt <= 3; attempt++)
+            async Task<JsonObject> SendPart(string part)
             {
-                state = "unknown";
-                try { receipt = await telegram.SendStandingAsync(bot,source,draft.Chat,draft.Topic,draft.Text,ct); state="sent"; }
-                catch (TelegramRejectedException ex)
+                for (var attempt = 1; ; attempt++)
                 {
-                    state = "failed";
-                    var pause = Math.Max(1, ex.RetryAfter ?? attempt);
-                    // Delay only this request, not the queue. An ambiguous post is never retried.
-                    if (attempt < 3 && (ex.SafeToRetry || ex.Code == 429) && pause <= 5)
+                    try { return await telegram.SendStandingAsync(bot,source,draft.Chat,draft.Topic,part,ct); }
+                    catch (TelegramRejectedException ex) when (attempt < 3 && (ex.SafeToRetry || ex.Code == 429) &&
+                        (ex.RetryAfter ?? attempt) <= 5)
                     {
-                        try { await Task.Delay(TimeSpan.FromSeconds(pause), ct); }
-                        catch (OperationCanceledException) { break; }
-                        continue;
+                        await Task.Delay(TimeSpan.FromSeconds(Math.Max(1, ex.RetryAfter ?? attempt)), ct);
                     }
                 }
-                catch (TelegramUncertainException) { }
-                catch (OperationCanceledException) { }
-                break;
             }
-            if (receipt is not null) receipt["operation_id"] = draft.Id;
-            store.FinishStanding(bot,source,draft,state,receipt);
+
+            using var pending = store.TrackText(bot, draft.Text);
+            var message = new TelegramText(draft.Text, agentHeader: source.Id == "agent_channel");
+            string state;
+            try
+            {
+                await message.SendAsync(SendPart, receipt =>
+                {
+                    receipt["operation_id"] = draft.Id;
+                    store.SaveStandingPart(bot, draft, receipt);
+                });
+                state = "sent";
+            }
+            catch (TelegramRejectedException) { state = "failed"; }
+            catch (TelegramUncertainException) { state = "unknown"; }
+            catch (OperationCanceledException) { state = "unknown"; }
+            if (message.Receipt is { } receipt) receipt["operation_id"] = draft.Id;
+            store.FinishStanding(bot,source,draft,state,message.Receipt);
         }
         return store.FindStanding(bot,source,id) ?? throw new ApiError("draft_unavailable",404);
     }

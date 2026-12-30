@@ -113,7 +113,7 @@ public sealed class ReplyService(GatewayConfig config, GatewayStore store, Teleg
         bool fromAgent = (string?)ev.Envelope["data"]?["provenance"] == "gateway_bot";
         if (!(agent && fromAgent) && source.WebhookRoute is { } route && !store.IsRoutedEvent(id, route))
             throw new ApiError("event_unavailable", 404);
-        if (string.IsNullOrWhiteSpace(text) || text.Contains('\0') || text.EnumerateRunes().Count() > 4000)
+        if (!TelegramText.Valid(text))
             throw new ApiError("invalid_text");
         if (replyId != null && !Regex.IsMatch(replyId, @"\A[A-Za-z0-9_.:-]{1,128}\z"))
             throw new ApiError("invalid_reply_id");
@@ -140,16 +140,18 @@ public sealed class ReplyService(GatewayConfig config, GatewayStore store, Teleg
         var bot = config.Bots.FirstOrDefault(b => b.Id == job.Event.Bot);
         if (bot == null || !bot.EffectiveReplySources.Any(s => s.Id == job.Source) || !EventAccess.Allows(store, bot, job.Event))
         {
-            store.FinishReply(job, "revoked", null, "policy_changed");
+            store.FinishReply(job, "revoked", job.Progress, "policy_changed");
             return;
         }
-        JsonObject? receipt = null;
+        using var pending = store.TrackText(bot, job.Text);
+        var message = new TelegramText(job.Text, job.Progress);
         string state = "sent";
         string? error = null;
         int delay = 0;
         try
         {
-            receipt = await telegram.SendReplyAsync(bot, job.Event.Envelope, job.Text, ct);
+            await message.SendAsync(part => telegram.SendReplyAsync(bot, job.Event.Envelope, part, ct),
+                receipt => store.SaveReplyPart(job, bot, receipt));
         }
         catch (TelegramRejectedException ex)
         {
@@ -163,7 +165,7 @@ public sealed class ReplyService(GatewayConfig config, GatewayStore store, Teleg
             state = "unknown";
             error = "telegram_unconfirmed";
         }
-        store.FinishReply(job, state, receipt, error, delay);
+        store.FinishReply(job, state, message.Receipt, error, delay);
         logger.LogInformation("Bot {Bot} reply attempt {Attempt} is {State}", bot.Id, job.Attempt, state);
     }
 }

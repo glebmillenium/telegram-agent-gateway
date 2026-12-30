@@ -262,6 +262,8 @@ public static class GatewayApp
         {
             var (bot, source) = Identify(http, config);
             if (!http.Request.HasJsonContentType()) throw new ApiError("expected_json", 415);
+            if (http.Features.Get<Microsoft.AspNetCore.Http.Features.IHttpMaxRequestBodySizeFeature>() is { IsReadOnly:false } limit)
+                limit.MaxRequestBodySize = TelegramText.MaxJsonBytes;
             var body = await JsonNode.ParseAsync(http.Request.Body, cancellationToken: http.RequestAborted) as JsonObject
                 ?? throw new ApiError("invalid_request");
             if (http.Request.Path == "/local/attachment")

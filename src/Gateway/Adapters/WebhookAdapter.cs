@@ -16,7 +16,8 @@ public sealed class WebhookAdapter(HttpClient http) : IRouteAdapter
         var options = context.Route.Options;
         var uri = RouteOptions.WebhookDestination(options);
         var body = context.Event.ToJsonString(WireJson);
-        if (Encoding.UTF8.GetByteCount(body) > 65536)
+        var limit = (string?)context.Event["data"]?["provenance"] == "gateway_bot" ? TelegramText.MaxJsonBytes : 65536;
+        if (Encoding.UTF8.GetByteCount(body) > limit)
             throw new RouteDeliveryException("rejected", "webhook_body_too_large");
 
         using var request = new HttpRequestMessage(HttpMethod.Post, uri);

@@ -27,6 +27,7 @@ public sealed class TelegramPoller(GatewayConfig config, GatewayStore store, Tel
                     store.LookupReactionParent);
                 if (batch.NextOffset != offset)
                 {
+                    await store.WaitForTextReceipts(batch, ct);
                     foreach (var chat in store.AcceptBatch(bot, batch)) memberships.Discovered(chat);
                     foreach (var updateId in batch.RejectedUpdateIds)
                         logger.LogWarning("Telegram update {UpdateId} rejected for {Bot}: malformed payload.", updateId, bot.Id);

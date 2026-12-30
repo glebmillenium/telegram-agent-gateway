@@ -23,6 +23,7 @@ public sealed class ReplyApiTests
         public readonly ConcurrentQueue<long> Marks = new();
         public JsonArray? Batch { get; set; }
         public bool LoseReceipt { get; set; }
+        public int? FailSecondPost { get; set; }
         public string? Media { get; set; }
         public string FilePath { get; set; } = "files/fixture.bin";
         public static readonly byte[] FileBytes = [65, 0, 255, 66];
@@ -72,6 +73,9 @@ public sealed class ReplyApiTests
                     Assert.False(data.ContainsKey("link_preview_options"));
                     Sends.Enqueue(data);
                     await Task.Delay(30, ct);
+                    if (Sends.Count == 2 && FailSecondPost is int code)
+                        return new((HttpStatusCode)code) { Content=JsonContent.Create(new
+                            { ok=false, error_code=code, parameters=new { retry_after=1 } }) };
                     if (LoseReceipt) throw new HttpRequestException("fixture lost response");
                     result = new { chat=new { id=-12345 }, message_thread_id=(long?)data!["message_thread_id"], message_id=1000+Sends.Count,
                         reply_to_message=data["reply_parameters"] is { } parent ? new { message_id=(long)parent["message_id"]! } : null };
@@ -452,6 +456,87 @@ public sealed class ReplyApiTests
         Assert.Equal("sent",(string?)a["status"]);
         Assert.True(JsonNode.DeepEquals(a["receipt"], b["receipt"]));
         Assert.Single(instance.Telegram.Sends);
+    }
+
+    [Theory]
+    [InlineData(null, "sent")]
+    [InlineData(400, "failed")]
+    [InlineData(502, "unknown")]
+    public async Task DirectSendKeepsConfirmedParagraphsAcrossRestart(int? failure, string status)
+    {
+        await using var instance = new Instance(standing:true);
+        instance.Telegram.FailSecondPost = failure;
+        await instance.StartAsync();
+        var first = new string('А',2696) + "\r\n\r\n";
+        var second = new string('Б',2700);
+        var call = Rpc("send_message", new { request_id="sofi-5400", text=first + second });
+        var result = (await instance.PostAsync("/mcp",call))["result"]!["structuredContent"]!;
+        Assert.Equal(status,(string?)result["status"]);
+        Assert.Equal(1001L,(long?)result["receipt"]!["message_id"]);
+        Assert.Equal(2,(int?)result["receipt"]!["part_count"]);
+        Assert.Equal(failure is null ? new long[] { 1001,1002 } : new long[] { 1001 },
+            result["receipt"]!["message_ids"]!.AsArray().Select(n => (long)n!));
+        Assert.Equal(new[] { first, second }, instance.Telegram.Sends.Select(s => (string)s["text"]!));
+        Assert.All(instance.Telegram.Sends, part =>
+        {
+            Assert.Equal(-12345L,(long)part["chat_id"]!);
+            Assert.Equal(17L,(long)part["message_thread_id"]!);
+            Assert.Null(part["reply_parameters"]);
+        });
+        await instance.StopAsync();
+        await instance.StartAsync();
+        var repeat = (await instance.PostAsync("/mcp",call))["result"]!["structuredContent"]!;
+        Assert.True(JsonNode.DeepEquals(result,repeat));
+        Assert.Equal(2,instance.Telegram.Sends.Count);
+    }
+
+    [Fact]
+    public async Task SendMessageCountsScalarsAndKeepsUnicodeClustersAndFormatting()
+    {
+        await using var instance = new Instance(standing:true);
+        await instance.StartAsync();
+        async Task<JsonNode> Send(string id, string text) => (await instance.PostAsync("/mcp",
+            Rpc("send_message",new { request_id=id, text })))["result"]!["structuredContent"]!;
+        var full = string.Concat(Enumerable.Repeat("🙂",4096));
+        var single = await Send("one",full);
+        Assert.Equal(full, (string?)Assert.Single(instance.Telegram.Sends)["text"]);
+        Assert.Null(single["receipt"]!["message_ids"]);
+        var prefix = string.Concat(Enumerable.Repeat("🙂",4095));
+        var suffix = "👩‍💻e\u0301 " + string.Concat(Enumerable.Repeat("🙂",3000)) + "\n**<plain>**";
+        var split = await Send("two",prefix + suffix);
+        Assert.Equal("sent",(string?)split["status"]);
+        Assert.Equal(new[] { full,prefix,suffix },instance.Telegram.Sends.Select(s => (string)s["text"]!));
+    }
+
+    [Fact]
+    public async Task ReplyRetriesOnlyThrottledPartAndPreservesOriginalParent()
+    {
+        await using var instance = new Instance(directReply:true);
+        instance.Telegram.FailSecondPost = 429;
+        await instance.StartAsync();
+        var request = new { eventId=Id, text=new string('z',4096) + "Я", reply_id="long-reply" };
+        var result = await instance.PostAsync("/local/reply", request);
+        Assert.Equal("queued", (string?)result["status"]);
+        Assert.Equal(1001L, (long?)result["receipt"]!["message_ids"]![0]);
+        await instance.StopAsync();
+        await instance.StartAsync();
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(6));
+        do
+        {
+            await Task.Delay(100,limit.Token);
+            result = await instance.PostAsync("/local/reply",request);
+        } while ((string?)result["status"] is "queued" or "sending");
+        Assert.Equal("sent", (string?)result["status"]);
+        Assert.Equal(new long[] { 1001,1003 },result["receipt"]!["message_ids"]!.AsArray().Select(i => (long)i!));
+        Assert.Equal(new[] { new string('z',4096), "Я", "Я" }, instance.Telegram.Sends.Select(s => (string)s["text"]!));
+        Assert.All(instance.Telegram.Sends, part =>
+        {
+            Assert.Equal(17L,(long?)part["message_thread_id"]);
+            Assert.Equal(81L,(long?)part["reply_parameters"]!["message_id"]);
+            Assert.False((bool)part["reply_parameters"]!["allow_sending_without_reply"]!);
+        });
+        var store = instance.App!.Services.GetRequiredService<GatewayStore>();
+        Assert.True(store.IsOwnReply("fixture",-12345,17,1003));
     }
 
     [Fact]

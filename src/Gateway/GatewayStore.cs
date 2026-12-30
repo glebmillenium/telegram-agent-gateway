@@ -6,7 +6,8 @@ namespace TelegramGateway;
 
 public sealed record StoredEvent(string Bot, string Fingerprint, JsonObject Envelope);
 public sealed record DeliveryJob(string EventId, int Attempt, StoredEvent Event);
-public sealed record ReplyJob(string EventId, string Source, string Key, string Text, int Attempt, StoredEvent Event);
+public sealed record ReplyJob(string EventId, string Source, string Key, string Text, int Attempt, StoredEvent Event,
+    JsonObject? Progress = null);
 public sealed record SavedCallback(string EventId, string Route, string Text, int Attempts, StoredEvent Event);
 public sealed class ApiError(string code, int status = 400) : Exception(code)
 {
@@ -58,6 +59,9 @@ public sealed partial class GatewayStore : IDisposable
                         chat INTEGER NOT NULL, topic INTEGER NOT NULL, mid INTEGER NOT NULL,
                         name TEXT NOT NULL, PRIMARY KEY(chat,topic));
                     CREATE TABLE IF NOT EXISTS verified_outbound(bot TEXT NOT NULL, chat INTEGER NOT NULL, topic INTEGER NOT NULL, mid INTEGER NOT NULL, PRIMARY KEY(bot,chat,topic,mid));
+                    CREATE TABLE IF NOT EXISTS telegram_text_parts(
+                        chat INTEGER NOT NULL, mid INTEGER NOT NULL, sender INTEGER NOT NULL,
+                        PRIMARY KEY(chat,mid));
                     CREATE TABLE IF NOT EXISTS deliveries(
                         event TEXT NOT NULL REFERENCES events(id), bot TEXT NOT NULL, route TEXT NOT NULL,
                         state TEXT NOT NULL DEFAULT 'queued', attempts INTEGER NOT NULL DEFAULT 0,
@@ -233,7 +237,7 @@ public sealed partial class GatewayStore : IDisposable
                 while (next < index)
                 {
                     var envelope = batch.Events[next++];
-                    if (!TryRouteTelegramReaction(bot, envelope)) AcceptEvent(bot, envelope);
+                    if (!TryRouteTelegramReaction(bot, envelope) && !IsTextPartEcho(envelope)) AcceptEvent(bot, envelope);
                 }
             }
             // Membership changes can be interleaved with messages in one getUpdates response.
@@ -488,7 +492,7 @@ public sealed partial class GatewayStore : IDisposable
     public ReplyJob? ClaimReply(string? id = null, string? source = null, string? key = null) => Write<ReplyJob?>(() =>
     {
         using var cmd = Command("""
-            SELECT event,source,key,text,attempts FROM replies WHERE state='queued' AND due<=unixepoch('subsec')
+            SELECT event,source,key,text,attempts,receipt FROM replies WHERE state='queued' AND due<=unixepoch('subsec')
                 AND ($p0 IS NULL OR (event=$p0 AND source=$p1 AND key=$p2)) ORDER BY rowid LIMIT 1
             """, id, source, key);
         using var reader = cmd.ExecuteReader();
@@ -498,10 +502,32 @@ public sealed partial class GatewayStore : IDisposable
         key = reader.GetString(2);
         var text = reader.GetString(3);
         var attempt = reader.GetInt32(4) + 1;
+        var progress = reader.IsDBNull(5) ? null : JsonNode.Parse(reader.GetString(5))!.AsObject();
         reader.Close();
         Execute("UPDATE replies SET state='sending',attempts=attempts+1 WHERE event=$p0 AND source=$p1 AND key=$p2", id, source, key);
         Trace(id, source, "telegram_started");
-        return new(id, source, key, text, attempt, Event(id)!);
+        return new(id, source, key, text, attempt, Event(id)!, progress);
+    });
+
+    private void RecordTextPart(BotConfig bot, long chat, long? topic, JsonObject receipt)
+    {
+        var mid = receipt["message_ids"] is JsonArray ids ? ids[^1] : receipt["message_id"];
+        Execute("INSERT OR IGNORE INTO verified_outbound VALUES($p0,$p1,$p2,$p3)",
+            bot.Id, chat, topic is null or 0 ? -1 : topic, (long)mid!);
+        if (receipt["message_ids"] is not null && bot.Options["expected_bot_id"] is { } sender)
+            Execute("INSERT OR IGNORE INTO telegram_text_parts VALUES($p0,$p1,$p2)", chat, (long)mid!,
+                TelegramIngress.Number(sender, 1, TelegramIngress.MaxId));
+    }
+
+    internal void SaveReplyPart(ReplyJob job, BotConfig bot, JsonObject receipt) => Write(() =>
+    {
+        if (Execute("""
+            UPDATE replies SET receipt=$p3 WHERE event=$p0 AND source=$p1 AND key=$p2 AND state='sending'
+            """, job.EventId, job.Source, job.Key, receipt.ToJsonString()) != 1)
+            throw new InvalidOperationException("Reply is not claimed.");
+        var data = job.Event.Envelope["data"]!;
+        RecordTextPart(bot, (long)data["chat_id"]!, (long?)data["topic_id"], receipt);
+        return true;
     });
 
     public void FinishReply(ReplyJob job, string state, JsonObject? receipt, string? error, int delay = 0) =>
@@ -510,12 +536,15 @@ public sealed partial class GatewayStore : IDisposable
             var finished = Execute("""
                 UPDATE replies SET state=$p3, receipt=$p4, error=$p5, sent_mid=$p6,due=unixepoch('subsec')+$p7
                 WHERE event=$p0 AND source=$p1 AND key=$p2 AND state='sending'
-                """, job.EventId, job.Source, job.Key, state, receipt?.ToJsonString(), error, (long?)receipt?["message_id"], delay);
+                """, job.EventId, job.Source, job.Key, state, receipt?.ToJsonString(), error,
+                state == "sent" ? (long?)receipt?["message_id"] : null, delay);
             Trace(job.EventId, job.Source, state == "sent" ? "telegram_confirmed" : "telegram_" + state, error);
             if (finished == 1 && state == "sent" && receipt?["message_id"] is { } sent &&
                 job.Event.Envelope["data"] is JsonObject data &&
                 config.Bots.FirstOrDefault(b => b.Id == job.Event.Bot) is { } sender)
             {
+                if (receipt["message_ids"] is not null)
+                    RecordTextPart(sender, (long)data["chat_id"]!, (long?)data["topic_id"], receipt);
                 var returnsToSender = (string?)data["provenance"] == "gateway_bot" && data["agent_sender"] is not null;
                 if (returnsToSender)
                     RouteAgentResult(sender, job, data, (long)sent);
